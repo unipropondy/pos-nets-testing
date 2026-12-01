@@ -7,6 +7,9 @@ const { sanitizeFieldsForLogging, sanitizeRawHex } = require('../utils/netsProto
 const COMM_LOGS = [];
 const MAX_LOGS = 100;
 
+// POS-014 Concurrency Guard: Track active in-flight payment request tokens / table IDs
+const ACTIVE_PAYMENT_MUTEX = new Set();
+
 function logComm(direction, title, data) {
   // Sanitize data to prevent leaking PAN, CAN, Track, or cardholder credentials
   let safeData = data;
@@ -107,25 +110,149 @@ router.get('/logs', (req, res) => {
 });
 
 /**
+ * GET /api/nets/readiness
+ * Non-blocking pre-flight terminal readiness & safety barrier check for cashier UI.
+ * Never dispatches terminal commands or interferes with active recovery.
+ */
+router.get('/readiness', (req, res) => {
+  const commState = netsService.getCommState ? netsService.getCommState() : netsService.commState;
+  const uiStatus = netsService.getUiStatus ? netsService.getUiStatus() : (commState === 'READY' ? 'READY' : 'DISCONNECTED');
+  const isRecoveryActive = Boolean(netsService.isCommRecoveryInProgress || netsService.isRecoveryInProgress);
+  const activeUnresolved = netsService.loadUnresolvedTransactions();
+  const hasUnresolved = Boolean(activeUnresolved && activeUnresolved.length > 0);
+
+  let blockedReason = null;
+  if (isRecoveryActive || uiStatus === 'RECONCILING') {
+    blockedReason = 'Terminal recovery or transaction reconciliation is active. Please wait...';
+  } else if (hasUnresolved || uiStatus === 'UNRESOLVED_TRANSACTION') {
+    blockedReason = 'Previous NETS transaction requires reconciliation. New payment is temporarily blocked.';
+  } else if (uiStatus === 'DISCONNECTED' || uiStatus === 'TCP_REACHABLE' || uiStatus === 'ECR_NOT_READY') {
+    blockedReason = `Terminal communication is ${uiStatus} (${commState}). Readiness verification required before payment.`;
+  }
+
+  return res.json({
+    success: uiStatus === 'READY' && !hasUnresolved && !isRecoveryActive,
+    commState,
+    uiStatus,
+    isRecoveryActive,
+    hasUnresolved,
+    unresolvedCount: activeUnresolved.length,
+    currentUnresolved: hasUnresolved ? activeUnresolved[0] : null,
+    blockedReason,
+  });
+});
+
+/**
+ * POST /api/nets/recover
+ * Triggers independent communication recovery (TCP probe + FC55 RC=00) on the running backend's NetsService instance.
+ */
+router.post('/recover', async (req, res) => {
+  try {
+    const maxWaitMs = Number(req.body?.maxWaitMs) || 60000;
+    const recovered = await netsService.restoreTerminalCommunication(maxWaitMs);
+    const commState = netsService.getCommState ? netsService.getCommState() : netsService.commState;
+    const uiStatus = netsService.getUiStatus ? netsService.getUiStatus() : commState;
+    return res.status(recovered && commState === 'READY' ? 200 : 503).json({
+      success: Boolean(recovered && commState === 'READY'),
+      recovered: Boolean(recovered),
+      commState,
+      uiStatus,
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      recovered: false,
+      commState: netsService.commState,
+      error: err.message,
+    });
+  }
+});
+
+/**
  * POST /api/nets/status
  * FC 55: Request Terminal Status
+ * Returns distinct structured states:
+ * - DISCONNECTED
+ * - TCP_REACHABLE
+ * - RECONCILING
+ * - ECR_NOT_READY
+ * - READY
+ * - UNRESOLVED_TRANSACTION
+ * Never disrupts or interrupts active communication recovery.
  */
 router.post('/status', async (req, res) => {
+  const commState = netsService.getCommState ? netsService.getCommState() : netsService.commState;
+  const isRecoveryActive = Boolean(netsService.isCommRecoveryInProgress || netsService.isRecoveryInProgress);
+  const activeUnresolved = netsService.loadUnresolvedTransactions();
+  const hasUnresolved = Boolean(activeUnresolved && activeUnresolved.length > 0);
+  const currentUiStatus = netsService.getUiStatus ? netsService.getUiStatus() : commState;
+
+  // If recovery is currently running, immediately return structured recovery-in-progress response
+  if (isRecoveryActive) {
+    return res.status(200).json({
+      success: false,
+      isRecoveryActive: true,
+      commState: commState || 'RECONCILING',
+      uiStatus: 'RECONCILING',
+      message: 'Terminal communication recovery is currently active. Please wait...',
+      hasUnresolved,
+      unresolvedCount: activeUnresolved.length,
+      currentUnresolved: hasUnresolved ? activeUnresolved[0] : null,
+    });
+  }
+
+  // If terminal communication state is not READY, return structured state without sending new FC55
+  if (commState !== 'READY') {
+    return res.status(200).json({
+      success: false,
+      isRecoveryActive: false,
+      commState,
+      uiStatus: currentUiStatus,
+      message: `Terminal communication is ${currentUiStatus} (${commState}). Verification with FC55 RC=00 required.`,
+      hasUnresolved,
+      unresolvedCount: activeUnresolved.length,
+      currentUnresolved: hasUnresolved ? activeUnresolved[0] : null,
+    });
+  }
+
   try {
     logComm('TX', 'FC 55 - Terminal Status Request', { ecn: netsService.getCurrentEcn() });
-    const result = await netsService.requestTerminalStatus();
+    const result = await netsService.requestTerminalStatus({
+      source: 'API_STATUS_ROUTE',
+      requestId: req.headers['x-request-id'] || 'REQ_STATUS_' + Date.now(),
+    });
     logComm('RX', 'FC 55 - Terminal Status Response', result);
+
+    const uiStatus = hasUnresolved ? 'UNRESOLVED_TRANSACTION' : (result.success ? 'READY' : 'ECR_NOT_READY');
 
     res.json({
       success: result.success,
+      isRecoveryActive: false,
+      commState: netsService.getCommState ? netsService.getCommState() : 'READY',
+      uiStatus,
       responseCode: result.responseCode,
       description: result.description,
       fields: result.fields,
       rawHex: sanitizeRawHex(result.rawHex),
+      hasUnresolved,
+      unresolvedCount: activeUnresolved.length,
+      currentUnresolved: hasUnresolved ? activeUnresolved[0] : null,
     });
   } catch (err) {
-    logComm('ERR', 'FC 55 - Error', { error: err.message });
-    res.status(500).json({ success: false, error: err.message });
+    logComm('ERR', 'FC 55 - Error', { error: err.message, code: err.code });
+    const isDeferred = err.code === 'ECOMMRECOVERYACTIVE';
+    const uiStatus = isDeferred ? 'RECONCILING' : (netsService.getUiStatus ? netsService.getUiStatus() : 'ECR_NOT_READY');
+    res.status(200).json({
+      success: false,
+      isRecoveryActive: isDeferred,
+      commState: netsService.commState || 'FAILED',
+      uiStatus,
+      error: err.message,
+      code: err.code,
+      hasUnresolved,
+      unresolvedCount: activeUnresolved.length,
+      currentUnresolved: hasUnresolved ? activeUnresolved[0] : null,
+    });
   }
 });
 
@@ -287,38 +414,155 @@ async function handlePaymentExecution(req, res, { isQr, isFlashPay = false, isCr
     return res.status(400).json({ success: false, error: 'Valid amount is required.' });
   }
 
+  // Prevent double-click race conditions and duplicate dispatches
+  const mutexKey = cashierActionToken || (tableId ? `TBL_${tableId}` : `AMT_${amount}_${ecrRef || 'NOREF'}`);
+  if (ACTIVE_PAYMENT_MUTEX.has(mutexKey)) {
+    console.warn(`[${new Date().toISOString()}] [PAYMENT_MUTEX_BLOCKED] Duplicate request detected for ${mutexKey}. Rejecting concurrent execution.`);
+    return res.status(429).json({
+      success: false,
+      isBusy: true,
+      error: 'Payment request already in progress. Please wait for the current action to complete.',
+      errorCode: 'ETERMINALBUSY',
+    });
+  }
+  ACTIVE_PAYMENT_MUTEX.add(mutexKey);
+
   logComm('TX', title, { amount, ecrRef, isQr, isFlashPay, isCreditCard, tableId, retrySameEcn, requestId, triggerSource });
 
-  // Broadcast initial terminal payment status
-  const waitingMessage = retrySameEcn
+  // POS-013 / POS-014 Pre-Dispatch Safety Gates:
+  // 1. Check communication recovery / active reconciliation state
+  // 2. Check unresolved transaction state
+  // 3. Check terminal communication state
+  // NEVER emit WAITING_CARD ("Please tap/insert card...") before FC30 is actually dispatched!
+  const commState = netsService.getCommState ? netsService.getCommState() : netsService.commState;
+  const isRecoveryActive = Boolean(netsService.isCommRecoveryInProgress || netsService.isRecoveryInProgress);
+  const activeUnresolvedList = netsService.loadUnresolvedTransactions();
+  const hasUnresolved = Boolean(activeUnresolvedList && activeUnresolvedList.length > 0);
+  const pendingUnres = hasUnresolved ? activeUnresolvedList[0] : null;
+  const pendingEcn = pendingUnres ? (pendingUnres.originalEcn || pendingUnres.ecn) : null;
+
+  console.log(`[${new Date().toISOString()}] [PAYMENT_DISPATCH_CHECK] TableID=${tableId || 'NONE'}, ECRRef=${ecrRef}, Amount=${amount}, RetrySameECN=${retrySameEcn || 'NONE'}, CommState=${commState}, RecoveryActive=${isRecoveryActive}, HasUnresolved=${hasUnresolved}, PendingECN=${pendingEcn || 'NONE'}`);
+
+  if (isRecoveryActive) {
+    ACTIVE_PAYMENT_MUTEX.delete(mutexKey);
+    const recMsg = 'Terminal communication recovery or reconciliation is in progress. Please wait...';
+    if (io) {
+      io.emit('terminal_payment_sync', {
+        tableId,
+        status: 'RECONCILING',
+        message: recMsg,
+        paymentMethod: paymentMethodName,
+        amount: parseFloat(amount),
+        ecrRef,
+        pendingUnresolvedEcn: pendingEcn,
+      });
+    }
+    return res.status(409).json({
+      success: false,
+      approved: false,
+      status: 'reconciling',
+      uiStatus: 'RECONCILING',
+      error: recMsg,
+      errorCode: 'ECOMMRECOVERYACTIVE',
+      unresolved: pendingUnres,
+    });
+  }
+
+  if (hasUnresolved && !retrySameEcn) {
+    const incomingRef = ecrRef ? String(ecrRef).trim() : '';
+    const pendingRef = pendingUnres.ecrRef ? String(pendingUnres.ecrRef).trim() : '';
+    const isSameRef = Boolean(incomingRef) && Boolean(pendingRef) && (
+      incomingRef === pendingRef || incomingRef.endsWith(pendingRef) || pendingRef.endsWith(incomingRef)
+    );
+    const incomingTable = tableId ? String(tableId).trim() : '';
+    const pendingTable = pendingUnres.tableId ? String(pendingUnres.tableId).trim() : '';
+    const isSameTable = Boolean(incomingTable) && Boolean(pendingTable) && (incomingTable === pendingTable);
+
+    if (!isSameRef && !isSameTable) {
+      ACTIVE_PAYMENT_MUTEX.delete(mutexKey);
+      const blockMsg = 'Previous NETS transaction requires reconciliation. New payment is temporarily blocked.';
+      console.warn(`[${new Date().toISOString()}] [PAYMENT_BLOCKED_UNRESOLVED] TableID=${tableId || 'NONE'}, ECRRef=${ecrRef} blocked by PendingECN=${pendingEcn}.`);
+      if (io) {
+        io.emit('terminal_payment_sync', {
+          tableId,
+          status: 'UNRESOLVED_TRANSACTION',
+          message: blockMsg,
+          paymentMethod: paymentMethodName,
+          amount: parseFloat(amount),
+          ecrRef,
+          pendingUnresolvedEcn: pendingEcn,
+          unresolved: pendingUnres,
+        });
+      }
+      return res.status(409).json({
+        success: false,
+        approved: false,
+        status: 'conflict',
+        isConflict: true,
+        uiStatus: 'UNRESOLVED_TRANSACTION',
+        error: blockMsg,
+        errorCode: 'EUNRESOLVED_TRANSACTION',
+        originalEcn: pendingEcn,
+        unresolved: pendingUnres,
+      });
+    }
+  }
+
+  if (commState !== 'READY') {
+    ACTIVE_PAYMENT_MUTEX.delete(mutexKey);
+    const uiStatus = netsService.getUiStatus ? netsService.getUiStatus() : 'DISCONNECTED';
+    const commMsg = `Terminal communication is ${uiStatus} (${commState}). Verification with FC55 RC=00 required before payment.`;
+    if (io) {
+      io.emit('terminal_payment_sync', {
+        tableId,
+        status: uiStatus,
+        message: commMsg,
+        paymentMethod: paymentMethodName,
+        amount: parseFloat(amount),
+        ecrRef,
+      });
+    }
+    return res.status(503).json({
+      success: false,
+      approved: false,
+      status: 'failed',
+      uiStatus,
+      commState,
+      error: commMsg,
+      errorCode: 'ECOMMUNICATIONNOTREADY',
+    });
+  }
+
+  // Broadcast initial non-card-prompt status; WAITING_CARD is emitted ONLY once FC30/I0 is actually dispatched
+  const initialMessage = retrySameEcn
     ? `Recovering transaction (ECN=${retrySameEcn}) from NETS terminal...`
-    : isCreditCard
-      ? 'Please insert, swipe or tap Credit Card (Visa/Master/AMEX) on terminal...'
-      : isQr
-        ? 'Presenting QR code on terminal...'
-        : isFlashPay
-          ? 'Please tap NETS FlashPay card on terminal...'
-          : 'Please tap, insert NETS card on terminal...';
+    : hasUnresolved
+      ? `Previous NETS transaction (ECN=${pendingEcn}) requires reconciliation. Verifying terminal status...`
+      : 'Verifying NETS terminal readiness before payment...';
+
+  const initialStatus = (retrySameEcn || hasUnresolved) ? 'RECONCILING' : 'PROCESSING';
 
   if (io) {
     io.emit('terminal_payment_sync', {
       tableId,
-      status: retrySameEcn ? 'RECONCILING' : 'WAITING_CARD',
-      message: waitingMessage,
+      status: initialStatus,
+      message: initialMessage,
       paymentMethod: paymentMethodName,
       amount: parseFloat(amount),
       ecrRef,
       retrySameEcn,
+      pendingUnresolvedEcn: pendingEcn,
     });
   }
 
   try {
     const onProgress = (prog) => {
       if (io) {
-        const isReconciling = prog.status === 'recovery_wait' || prog.status === 'recovering';
+        const isReconciling = prog.status === 'recovery_wait' || prog.status === 'recovering' || prog.status === 'auto_reconciling' || prog.status === 'tcp_reachable';
+        const isWaitingCard = prog.status === 'waiting_card';
         io.emit('terminal_payment_sync', {
           tableId,
-          status: isReconciling ? 'RECONCILING' : 'PROCESSING',
+          status: isReconciling ? 'RECONCILING' : isWaitingCard ? 'WAITING_CARD' : 'PROCESSING',
           message: prog.message,
           paymentMethod: paymentMethodName,
           amount: parseFloat(amount),
@@ -331,6 +575,7 @@ async function handlePaymentExecution(req, res, { isQr, isFlashPay = false, isCr
     const purchaseOpts = {
       amount: parseFloat(amount),
       ecrRef,
+      tableId,
       retrySameEcn,
       onProgress,
       isCashierInitiated: Boolean(isCashierInitiated),
@@ -412,25 +657,53 @@ async function handlePaymentExecution(req, res, { isQr, isFlashPay = false, isCr
   } catch (err) {
     logComm('ERR', `${title} Failure`, { error: err.message, code: err.code });
     const isConflict = Boolean(err.code === 'EUNRESOLVED_TRANSACTION');
+    const isRecoveryActiveErr = Boolean(err.code === 'ECOMMRECOVERYACTIVE');
+    const isNotReadyErr = Boolean(err.code === 'ECOMMUNICATIONNOTREADY');
     const isBusy = Boolean(err.code === 'ETERMINALBUSY' || err.isNak);
     const isTimeout = Boolean(err.isTimeout || err.code === 'ETIMEDOUT');
     const isUnknownStatus = Boolean(err.code === 'ERECONCILIATIONREQUIRED' || err.isUncertain);
-    const syncStatus = isBusy ? 'TERMINAL_BUSY' : isConflict ? 'BLOCKED_UNRESOLVED' : isUnknownStatus ? 'UNKNOWN' : isTimeout ? 'TIMEOUT' : 'FAILED';
-    const statusType = isBusy ? 'busy' : isConflict ? 'conflict' : isUnknownStatus ? 'unknown' : isTimeout ? 'timeout' : 'failed';
+    const uiStatus = isConflict
+      ? 'UNRESOLVED_TRANSACTION'
+      : isRecoveryActiveErr
+        ? 'RECONCILING'
+        : isNotReadyErr
+          ? (netsService.getUiStatus ? netsService.getUiStatus() : 'ECR_NOT_READY')
+          : isUnknownStatus
+            ? 'UNRESOLVED_TRANSACTION'
+            : 'FAILED';
+    const syncStatus = isBusy
+      ? 'TERMINAL_BUSY'
+      : isConflict
+        ? 'UNRESOLVED_TRANSACTION'
+        : isRecoveryActiveErr
+          ? 'RECONCILING'
+          : isNotReadyErr
+            ? uiStatus
+            : isUnknownStatus
+              ? 'UNKNOWN'
+              : isTimeout
+                ? 'TIMEOUT'
+                : 'FAILED';
+    const statusType = isBusy ? 'busy' : isConflict ? 'conflict' : isRecoveryActiveErr ? 'reconciling' : isUnknownStatus ? 'unknown' : isTimeout ? 'timeout' : 'failed';
     const userMessage = isBusy
       ? err.message || 'Terminal is currently busy. Please wait a moment and try again.'
       : isConflict
-        ? err.message
-        : isUnknownStatus
-          ? 'Transaction Status Unknown / Requires Reconciliation'
-          : isTimeout
-            ? 'Transaction Timed Out'
-            : err.message;
+        ? 'Previous NETS transaction requires reconciliation. New payment is temporarily blocked.'
+        : isRecoveryActiveErr
+          ? 'Terminal communication recovery is currently active. Please wait...'
+          : isNotReadyErr
+            ? (err.message || 'Terminal communication is not ready.')
+            : isUnknownStatus
+              ? 'Transaction Status Unknown - Requires Reconciliation'
+              : isTimeout
+                ? 'Transaction Timed Out'
+                : err.message;
 
     if (io) {
       io.emit('terminal_payment_sync', {
         tableId,
         status: syncStatus,
+        uiStatus,
         message: userMessage,
         paymentMethod: paymentMethodName,
         amount: parseFloat(amount),
@@ -439,11 +712,12 @@ async function handlePaymentExecution(req, res, { isQr, isFlashPay = false, isCr
       });
     }
 
-    const httpStatus = isBusy ? 429 : (isConflict || isUnknownStatus) ? 409 : 500;
+    const httpStatus = isBusy ? 429 : (isConflict || isUnknownStatus || isRecoveryActiveErr) ? 409 : isNotReadyErr ? 503 : 500;
     return res.status(httpStatus).json({
       success: false,
       approved: false,
       status: statusType,
+      uiStatus,
       isBusy,
       isConflict,
       isTimeout,
@@ -455,6 +729,8 @@ async function handlePaymentExecution(req, res, { isQr, isFlashPay = false, isCr
       recoveryAttempts: err.recoveryAttempts || null,
       unresolved: err.unresolved || null,
     });
+  } finally {
+    ACTIVE_PAYMENT_MUTEX.delete(mutexKey);
   }
 }
 
@@ -532,9 +808,6 @@ router.post('/payment', async (req, res) => {
  */
 router.post('/qr-request', async (req, res) => {
   const { amount, ecrRef } = req.body;
-  if (!amount || isNaN(parseFloat(amount)) || parseFloat(amount) <= 0) {
-    return res.status(400).json({ success: false, error: 'Valid amount is required.' });
-  }
 
   try {
     logComm('TX', 'FC Q1 - QR Payload Request', { amount, ecrRef });
@@ -658,10 +931,10 @@ router.post('/reconcile-approved-transaction', async (req, res) => {
       const reason = !inquiry.success
         ? `FC 56 terminal inquiry failed: ${inquiry.description}`
         : !isRefMatched
-        ? `ECR reference mismatch (Terminal: '${inqRef}', POS: '${expectedRef}')`
-        : !isAmtMatched
-        ? `Amount mismatch (Terminal: '${inqAmt}', POS: '${amountStr}')`
-        : 'Terminal last transaction was not approved';
+          ? `ECR reference mismatch (Terminal: '${inqRef}', POS: '${expectedRef}')`
+          : !isAmtMatched
+            ? `Amount mismatch (Terminal: '${inqAmt}', POS: '${amountStr}')`
+            : 'Terminal last transaction was not approved';
 
       logComm('ERR', 'Reconciliation Mismatch', { reason, inqRef, expectedRef, inqAmt, amountStr });
       return res.status(409).json({
@@ -692,10 +965,102 @@ router.post('/reconcile-approved-transaction', async (req, res) => {
  */
 router.get('/unresolved-transaction', (req, res) => {
   const unresolved = netsService.getUnresolvedTransaction();
+  const allUnresolved = netsService.loadUnresolvedTransactions();
   res.json({
     hasUnresolved: Boolean(unresolved),
     unresolved,
+    allUnresolved,
   });
+});
+
+/**
+ * POST /api/nets/reconcile-unresolved
+ * Explicit Dedicated Supervisor Workflow for Reconciling Unresolved Transactions
+ * Allows a supervisor to explicitly trigger FC 56 terminal inquiry for a specific pending transaction,
+ * without having a cashier click Pay on a new table/order!
+ */
+router.post('/reconcile-unresolved', async (req, res) => {
+  const { targetEcn, supervisorId = 'SUPERVISOR' } = req.body || {};
+  const io = req.app.get('socketio');
+  const unresList = netsService.loadUnresolvedTransactions();
+
+  if (!unresList || unresList.length === 0) {
+    return res.status(200).json({
+      success: true,
+      hasUnresolved: false,
+      message: 'No pending unresolved transactions found.',
+    });
+  }
+
+  const target = targetEcn
+    ? unresList.find(t => t.ecn === targetEcn || t.originalEcn === targetEcn)
+    : unresList[0];
+
+  if (!target) {
+    return res.status(404).json({
+      success: false,
+      error: `Unresolved transaction with ECN ${targetEcn} not found.`,
+    });
+  }
+
+  const ecn = target.originalEcn || target.ecn;
+  const refNum = target.ecrRef;
+  const amount = target.amount;
+  console.log(`[${new Date().toISOString()}] [SUPERVISOR_RECONCILE_DISPATCH] Supervisor=${supervisorId}, TargetECN=${ecn}, Ref=${refNum}, Amount=${amount}`);
+
+  if (io) {
+    io.emit('terminal_payment_sync', {
+      status: 'RECONCILING',
+      message: `Supervisor reconciliation in progress for transaction ECN ${ecn}...`,
+      pendingUnresolvedEcn: ecn,
+    });
+  }
+
+  try {
+    const recResult = await netsService.reconcileTransactionAutomatically({
+      unresolvedRecord: target,
+      context: {
+        triggerSource: 'SUPERVISOR_MANUAL_RECONCILE',
+        supervisorId,
+        requestId: 'SUP_' + Date.now(),
+      },
+    });
+
+    if (recResult && recResult.isApproved) {
+      if (io) {
+        io.emit('terminal_payment_sync', {
+          status: 'APPROVED',
+          message: `Transaction ECN ${ecn} successfully reconciled as APPROVED!`,
+          approvalCode: recResult.result?.approvalCode,
+          ecrRef: refNum,
+        });
+      }
+      return res.json({
+        success: true,
+        reconciled: true,
+        isApproved: true,
+        message: `Transaction ECN ${ecn} successfully reconciled and APPROVED.`,
+        result: recResult.result,
+      });
+    } else {
+      return res.json({
+        success: true,
+        reconciled: true,
+        isApproved: false,
+        message: `Transaction ECN ${ecn} reconciled as DECLINED / CANCELLED. Unresolved lock cleared.`,
+        result: recResult?.result,
+      });
+    }
+  } catch (err) {
+    console.error(`[${new Date().toISOString()}] [SUPERVISOR_RECONCILE_ERROR] ECN=${ecn}: ${err.message}`);
+    return res.status(409).json({
+      success: false,
+      reconciled: false,
+      error: err.message,
+      errorCode: err.code || 'ERECONCILIATIONREQUIRED',
+      unresolved: target,
+    });
+  }
 });
 
 /**

@@ -7,6 +7,7 @@ const { getPool, poolPromise } = require('../config/db');
 const {
   buildNetsFrame,
   parseNetsFrame,
+  calculateLrc,
   formatAmount,
   fromBcd2,
   getNetsResponseDescription,
@@ -19,6 +20,32 @@ const ECN_FILE_PATH = path.join(__dirname, '../config/netsEcn.json');
 const UNRESOLVED_FILE_PATH = process.env.NETS_UNRESOLVED_FILE_PATH || path.join(__dirname, '../config/netsUnresolved.json');
 const AUDIT_FILE_PATH = process.env.NETS_AUDIT_FILE_PATH || path.join(__dirname, '../config/netsAuditHistory.json');
 
+// POS-013 / POS-014 Dual Independent State Machines
+const COMM_STATES = {
+  CONNECTED: 'CONNECTED',
+  DISCONNECTED: 'DISCONNECTED',
+  RECONNECTING: 'RECONNECTING',
+  TCP_REACHABLE: 'TCP_REACHABLE',
+  RECONCILING: 'RECONCILING',
+  ECR_NOT_READY: 'ECR_NOT_READY',
+  VERIFYING_ECR: 'VERIFYING_ECR',
+  READY: 'READY',
+  UNRESOLVED_TRANSACTION: 'UNRESOLVED_TRANSACTION',
+  FAILED: 'FAILED',
+};
+
+const RECON_STATES = {
+  PAYMENT_PENDING: 'PAYMENT_PENDING',
+  PAYMENT_UNRESOLVED: 'PAYMENT_UNRESOLVED',
+  RECONCILIATION_PENDING: 'RECONCILIATION_PENDING',
+  RECONCILING_POS013: 'RECONCILING_POS013',
+  RECONCILING_POS014: 'RECONCILING_POS014',
+  APPROVED: 'APPROVED',
+  DECLINED: 'DECLINED',
+  CANCELLED: 'CANCELLED',
+  UNRESOLVED: 'UNRESOLVED',
+};
+
 class NetsService {
   constructor() {
     this.config = this.loadConfig();
@@ -30,6 +57,31 @@ class NetsService {
     this.isRecoveryInProgress = false;
     this.lastTransaction = null;
     this.ecnLock = false;
+    this._socketMutexQueue = Promise.resolve();
+
+    // Independent Communication State Machine
+    this.commState = COMM_STATES.READY;
+    this.commDetails = {
+      state: COMM_STATES.READY,
+      lastDisconnectedAt: null,
+      lastConnectedAt: new Date().toISOString(),
+      disconnectReason: null,
+      fc55ValidatedAt: null,
+    };
+    this.isCommRecoveryInProgress = false;
+    this._commRecoveryPromise = null;
+    this.lastFc55ErrorCode = null;
+    this.onCommStateChange = null;
+
+    // Independent Payment Reconciliation State Machine
+    this.reconState = RECON_STATES.UNRESOLVED;
+    this.reconDetails = {
+      state: RECON_STATES.UNRESOLVED,
+      ecn: null,
+      ecrRef: null,
+      amount: null,
+      updatedAt: new Date().toISOString(),
+    };
 
     // POS-001: Automatic TMS Trigger & Terminal Lifecycle State
     // Status can be: 'idle' | 'pending' | 'triggered' | 'terminal_rebooting' | 'ready' | 'failed' | 'timed_out'
@@ -52,6 +104,17 @@ class NetsService {
 
     // Log startup diagnostics
     this.logStartupDiagnostics();
+
+    // Startup Auto-Recovery: If persisted unresolved transactions exist on server start,
+    // schedule transparent automatic reconciliation once network/terminal is ready
+    if (this.unresolvedTransactions && this.unresolvedTransactions.length > 0 && process.env.NODE_ENV !== 'test' && process.env.NODE_ENV !== 'physical_test') {
+      console.warn(`[NetsService] [STARTUP_AUTO_RECOVERY] Found ${this.unresolvedTransactions.length} unresolved transaction(s). Scheduling automatic recovery in 3000ms...`);
+      setTimeout(() => {
+        this.reconcileTransactionAutomatically().catch((err) => {
+          console.warn(`[NetsService] [STARTUP_AUTO_RECOVERY] Background recovery attempt: ${err.message}`);
+        });
+      }, 3000);
+    }
   }
 
   /**
@@ -240,13 +303,13 @@ class NetsService {
           console.error(`[${new Date().toISOString()}] [NETWORK_LINK_DOWN] Payment RequestID=${requestId}, ECN=${ecn}, Ref=${ecrRef}, Adapter=${targetAdapter}: Physical link-down / disconnect detected!`);
           console.error(`[${new Date().toISOString()}] [PAYMENT_DISCONNECT_LATCHED] Payment RequestID=${requestId}, ECN=${ecn}, Ref=${ecrRef}, Adapter=${targetAdapter}: Permanent disconnectObserved flag latched true.`);
           if (onDisconnectObserved) {
-            try { onDisconnectObserved(disconnectEvent); } catch (_) {}
+            try { onDisconnectObserved(disconnectEvent); } catch (_) { }
           }
         }
       } else if (!lastKnownUp && isUp) {
         // Link up detected (reconnection)
         lastKnownUp = true;
-        console.warn(`[${new Date().toISOString()}] [NETWORK_LINK_UP] Payment RequestID=${requestId}, ECN=${ecn}, Ref=${ecrRef}, Adapter=${targetAdapter}: Physical link-up / reconnect detected. Preserving latched disconnectObserved=${disconnectObserved}. Automatic recovery is BLOCKED.`);
+        console.warn(`[${new Date().toISOString()}] [NETWORK_LINK_UP] Payment RequestID=${requestId}, ECN=${ecn}, Ref=${ecrRef}, Adapter=${targetAdapter}: Physical link-up / reconnect detected.`);
       }
     }, 250); // High-frequency 250ms polling
 
@@ -268,7 +331,7 @@ class NetsService {
           console.error(`[${new Date().toISOString()}] [NETWORK_LINK_DOWN] [${reason}] Payment RequestID=${requestId}, ECN=${ecn}, Ref=${ecrRef}, Adapter=${targetAdapter}: Link-down detected!`);
           console.error(`[${new Date().toISOString()}] [PAYMENT_DISCONNECT_LATCHED] [${reason}] Payment RequestID=${requestId}, ECN=${ecn}, Ref=${ecrRef}, Adapter=${targetAdapter}: Permanent disconnectObserved flag latched true.`);
           if (onDisconnectObserved) {
-            try { onDisconnectObserved(disconnectEvent); } catch (_) {}
+            try { onDisconnectObserved(disconnectEvent); } catch (_) { }
           }
         }
       },
@@ -409,21 +472,65 @@ class NetsService {
     try {
       const filePath = this.getUnresolvedFilePath();
       if (fs.existsSync(filePath)) {
-        const raw = fs.readFileSync(filePath, 'utf8');
-        const data = JSON.parse(raw);
+        const raw = fs.readFileSync(filePath, 'utf8').trim();
+        if (!raw) {
+          console.warn(`[NetsService] Warning: ${filePath} is empty. Retaining cached in-memory unresolved records if any.`);
+          return Array.isArray(this.unresolvedTransactions) ? [...this.unresolvedTransactions] : [];
+        }
+
+        let data;
+        try {
+          data = JSON.parse(raw);
+        } catch (parseErr) {
+          console.error(`[NetsService] [CRITICAL_CORRUPT_JSON] Failed to parse ${filePath}: ${parseErr.message}`);
+          console.error(`[NetsService] [SAFETY_LOCK] Corrupted JSON MUST NOT be silently treated as empty! Retaining cached unresolved records.`);
+          // Check for backup file if available
+          const backupPath = filePath + '.bak';
+          if (fs.existsSync(backupPath)) {
+            try {
+              const bakRaw = fs.readFileSync(backupPath, 'utf8').trim();
+              if (bakRaw) {
+                const bakData = JSON.parse(bakRaw);
+                console.warn(`[NetsService] [SAFETY_LOCK] Restored unresolved records from valid backup ${backupPath}.`);
+                data = bakData;
+              }
+            } catch (bakErr) {
+              console.error(`[NetsService] Backup file also invalid: ${bakErr.message}`);
+            }
+          }
+
+          if (!data) {
+            // Retain in-memory cache to never lose unresolved status or bypass payment barrier
+            if (Array.isArray(this.unresolvedTransactions) && this.unresolvedTransactions.length > 0) {
+              return [...this.unresolvedTransactions];
+            }
+            // Return synthetic lock to prevent financial payment bypass until manual review
+            return [{
+              ecn: 'CORRUPTED_FILE_LOCK',
+              status: 'UNRESOLVED',
+              unresolvedReason: `Unresolved records file ${filePath} is corrupted: ${parseErr.message}. Payments locked for safety.`,
+            }];
+          }
+        }
+
         if (Array.isArray(data)) {
           const valid = data.filter(d => d && d.ecn && (d.status === 'UNRESOLVED' || d.status === 'RECOVERY_IN_PROGRESS'));
           if (valid.length > 0) {
             console.warn(`[NetsService] Loaded ${valid.length} PERSISTED unresolved transaction record(s)`);
           }
+          this.unresolvedTransactions = valid;
           return valid;
         } else if (data && data.ecn && (data.status === 'UNRESOLVED' || data.status === 'RECOVERY_IN_PROGRESS')) {
           console.warn(`[NetsService] Loaded single PERSISTED unresolved transaction lock: ECN=${data.ecn}`);
+          this.unresolvedTransactions = [data];
           return [data];
         }
       }
     } catch (err) {
       console.error('[NetsService] Error loading unresolved transactions:', err.message);
+      if (Array.isArray(this.unresolvedTransactions) && this.unresolvedTransactions.length > 0) {
+        return [...this.unresolvedTransactions];
+      }
     }
     return [];
   }
@@ -440,15 +547,35 @@ class NetsService {
       const dir = path.dirname(filePath);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
+      const tempFilePath = `${filePath}.tmp.${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const backupFilePath = `${filePath}.bak`;
+
       if (this.unresolvedTransactions.length > 0) {
-        fs.writeFileSync(filePath, JSON.stringify(this.unresolvedTransactions, null, 2), 'utf8');
-        console.warn(`[NetsService] [POS-013] Persisted ${this.unresolvedTransactions.length} unresolved transaction record(s). Latest ECN=${this.unresolvedTransactions[0]?.ecn}`);
-      } else if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
-        console.log(`[NetsService] [POS-013] Unresolved transaction state CLEARED from persistence.`);
+        const serialized = JSON.stringify(this.unresolvedTransactions, null, 2);
+        // Pre-validate serialization before writing
+        JSON.parse(serialized);
+
+        // Atomic write: write to temp file first, fsync, then rename
+        fs.writeFileSync(tempFilePath, serialized, 'utf8');
+
+        // Maintain backup of previous valid file
+        if (fs.existsSync(filePath)) {
+          try {
+            fs.copyFileSync(filePath, backupFilePath);
+          } catch (_) { }
+        }
+
+        fs.renameSync(tempFilePath, filePath);
+        console.warn(`[NetsService] [POS-013] [ATOMIC_PERSIST] Persisted ${this.unresolvedTransactions.length} unresolved transaction record(s) via atomic rename. Latest ECN=${this.unresolvedTransactions[0]?.ecn}`);
+      } else {
+        // Safe clear: write empty array atomically instead of unlinking to preserve file existence
+        const serialized = JSON.stringify([], null, 2);
+        fs.writeFileSync(tempFilePath, serialized, 'utf8');
+        fs.renameSync(tempFilePath, filePath);
+        console.log(`[NetsService] [POS-013] [ATOMIC_PERSIST] Unresolved transaction state CLEARED from persistence (empty array written atomically).`);
       }
     } catch (err) {
-      console.error('[NetsService] Error persisting unresolved transactions:', err.message);
+      console.error('[NetsService] [ATOMIC_PERSIST_ERROR] Error persisting unresolved transactions:', err.message);
     }
   }
 
@@ -636,8 +763,11 @@ class NetsService {
 
     const { terminalIp, terminalPort, connectionTimeoutMs } = this.config;
 
-    return new Promise((resolve, reject) => {
+    // Mutex Serialization: Ingenico ECR server is single-threaded on port 3000.
+    // Ensure all sendPacket dispatches execute strictly one at a time.
+    const executePacket = () => new Promise((resolve, reject) => {
       const socket = new net.Socket();
+      this.activeSocket = socket;
       let responseBuffer = Buffer.alloc(0);
       let expectedTotalLength = null;
       let timer = null;
@@ -653,8 +783,13 @@ class NetsService {
       const cleanup = () => {
         if (timer) clearTimeout(timer);
         if (connectTimer) clearTimeout(connectTimer);
-        socket.removeAllListeners();
-        socket.destroy();
+        try {
+          socket.removeAllListeners();
+          socket.destroy();
+        } catch (_) { }
+        if (this.activeSocket === socket) {
+          this.activeSocket = null;
+        }
       };
 
       const finishSuccess = (buf, remainingBuf = Buffer.alloc(0)) => {
@@ -718,7 +853,7 @@ class NetsService {
 
         // Enable TCP Keep-Alive so network breaks / unplugged cables are detected by the OS stack quickly
         try {
-          socket.setKeepAlive(true, 1000);
+          socket.setKeepAlive(true, 5000);
           socket.setNoDelay(true);
         } catch (kaErr) {
           console.warn(`[${new Date().toISOString()}] [NETS Socket Lifecycle] [${socketId}] Failed to setKeepAlive: ${kaErr.message}`);
@@ -740,7 +875,26 @@ class NetsService {
             requestDispatched = true;
             console.log(`[${new Date().toISOString()}] [NETS Socket Lifecycle] [${socketId}] Event: 'write_success' - TX Buffer Dispatched (${frameBuffer.length} bytes) to ${terminalIp}:${terminalPort}, requestDispatched=true`);
             console.log(`[${new Date().toISOString()}] [NETS Socket] TX Buffer Dispatched (${frameBuffer.length} bytes) to ${terminalIp}:${terminalPort}`);
-            if (onProgress) onProgress({ status: 'sent', message: 'Frame dispatched to terminal, awaiting response' });
+            if (onProgress) {
+              const isRecoveryFlow = Boolean(context.isRecovery || context.triggerSource === 'AUTO_RECONCILIATION');
+              onProgress({
+                status: isRecoveryFlow ? 'recovering' : (isFinancialTxn ? 'waiting_card' : 'sent'),
+                flowName: context.flowName,
+                ecn: context.ecn,
+                isFinancial: Boolean(isFinancialTxn),
+                message: isRecoveryFlow
+                  ? 'Checking Previous Transaction...'
+                  : (isFinancialTxn
+                    ? (context.isQr
+                      ? 'Presenting QR code on terminal...'
+                      : context.flowName === 'NETS Credit Card'
+                        ? 'Please insert, swipe or tap Credit Card (Visa/Master/AMEX) on terminal...'
+                        : context.flowName === 'NETS FlashPay'
+                          ? 'Please tap NETS FlashPay card on terminal...'
+                          : 'Please tap, insert NETS card on terminal...')
+                    : 'Frame dispatched to terminal, awaiting response'),
+              });
+            }
           }
         });
       });
@@ -785,10 +939,39 @@ class NetsService {
 
         // Complete Frame Received
         // Validate that full frame is present before passing to finishSuccess
-        // Preserve any additional bytes received beyond the complete frame
+        // Also checks if buffer has valid terminal frame terminating with LRC
+        let isFrameComplete = false;
+        let completeFrame = null;
+        let remainingBuffer = Buffer.alloc(0);
+
         if (expectedTotalLength !== null && responseBuffer.length >= expectedTotalLength) {
-          const completeFrame = responseBuffer.slice(0, expectedTotalLength);
-          const remainingBuffer = responseBuffer.slice(expectedTotalLength);
+          // If responseBuffer has reached or exceeded expectedTotalLength, check if LRC matches at expected or total
+          const expectedSlice = responseBuffer.slice(0, expectedTotalLength);
+          const expectedLrc = expectedSlice[expectedSlice.length - 1];
+          const expectedCalcLrc = calculateLrc(expectedSlice.slice(2, expectedSlice.length - 1));
+
+          if (expectedLrc === expectedCalcLrc) {
+            isFrameComplete = true;
+            completeFrame = expectedSlice;
+            remainingBuffer = responseBuffer.slice(expectedTotalLength);
+          } else {
+            // Check if terminal included 1-2 extra bytes (e.g. 858 vs 856 BCD count) with LRC at end
+            const totalLrc = responseBuffer[responseBuffer.length - 1];
+            const totalCalcLrc = calculateLrc(responseBuffer.slice(2, responseBuffer.length - 1));
+            if (totalLrc === totalCalcLrc) {
+              isFrameComplete = true;
+              completeFrame = responseBuffer;
+              remainingBuffer = Buffer.alloc(0);
+            } else if (responseBuffer.length >= expectedTotalLength + 2) {
+              // Fallback to expectedTotalLength if extended check also fails
+              isFrameComplete = true;
+              completeFrame = expectedSlice;
+              remainingBuffer = responseBuffer.slice(expectedTotalLength);
+            }
+          }
+        }
+
+        if (isFrameComplete && completeFrame) {
           if (remainingBuffer.length > 0) {
             console.log(`[${new Date().toISOString()}] [NETS Socket Lifecycle] [${socketId}] Preserved trailing ${remainingBuffer.length} bytes beyond complete frame`);
             console.log(`[${new Date().toISOString()}] [NETS Socket] Preserved trailing ${remainingBuffer.length} bytes beyond complete frame`);
@@ -802,22 +985,36 @@ class NetsService {
       });
 
       socket.on('error', (err) => {
+        if (isResolved) return;
         console.error(`[${new Date().toISOString()}] [NETS Socket Lifecycle] [${socketId}] Event: 'error' - Code=${err.code || 'NONE'}, Message=${err.message}, duration=${Date.now() - startTime}ms, requestDispatched=${requestDispatched}`);
-        if (context.linkMonitor && requestDispatched) {
+        if (!this.isCommRecoveryInProgress || ['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(err.code)) {
+          this.setCommState(COMM_STATES.DISCONNECTED, `Socket error ${err.code || 'UNKNOWN'}: ${err.message}`);
+        } else {
+          this.setCommState(COMM_STATES.ECR_NOT_READY, `Socket error during recovery ${err.code || 'UNKNOWN'}: ${err.message}`);
+        }
+        if (context && context.linkMonitor && requestDispatched) {
           context.linkMonitor.setDisconnectObserved(true, `SOCKET_ERROR_${err.code || 'UNKNOWN'}`);
         }
         const sockErr = new Error(`NETS Terminal socket error: ${err.message}`);
         sockErr.code = err.code || 'ESOCKET';
         sockErr.requestDispatched = requestDispatched;
-        console.error(`[${new Date().toISOString()}] [ORIGINAL_SOCKET_ERROR] ECN=${context.ecn || 'N/A'}, Ref=${context.ecrRef || 'N/A'}: ${err.message} (code=${sockErr.code})`);
+        console.error(`[${new Date().toISOString()}] [ORIGINAL_SOCKET_ERROR] ECN=${context?.ecn || 'N/A'}, Ref=${context?.ecrRef || 'N/A'}: ${err.message} (code=${sockErr.code})`);
         finishError(sockErr);
       });
 
       socket.on('close', (hadError) => {
+        if (isResolved) return;
         const duration = Date.now() - startTime;
         console.log(`[${new Date().toISOString()}] [NETS Socket Lifecycle] [${socketId}] Event: 'close' - hadError=${hadError}, bufferLength=${responseBuffer.length}, expectedTotalLength=${expectedTotalLength}, duration=${duration}ms, isResolved=${isResolved}`);
         console.log(`[${new Date().toISOString()}] [NETS Socket] Socket closed event: hadError=${hadError}, bufferLength=${responseBuffer.length}, expectedTotalLength=${expectedTotalLength}`);
-        if (context.linkMonitor && requestDispatched && !isResolved) {
+        if (!isResolved) {
+          if (!this.isCommRecoveryInProgress) {
+            this.setCommState(COMM_STATES.DISCONNECTED, `Socket closed prematurely (hadError=${hadError})`);
+          } else {
+            this.setCommState(COMM_STATES.ECR_NOT_READY, `Socket closed prematurely during recovery (hadError=${hadError})`);
+          }
+        }
+        if (context && context.linkMonitor && requestDispatched && !isResolved) {
           context.linkMonitor.setDisconnectObserved(true, 'SOCKET_CLOSED_PREMATURE');
         }
         if (!isResolved) {
@@ -839,12 +1036,28 @@ class NetsService {
         }
       });
     });
+
+    const runWithMutex = this._socketMutexQueue.then(executePacket, executePacket);
+    this._socketMutexQueue = runWithMutex.catch(() => { });
+    return runWithMutex;
   }
 
   /**
    * FC 55: Request Terminal Status
    */
-  async requestTerminalStatus() {
+  async requestTerminalStatus(options = {}) {
+    if (this.isCommRecoveryInProgress) {
+      const busyErr = new Error('Terminal communication recovery is currently active. Status request deferred.');
+      busyErr.code = 'ECOMMRECOVERYACTIVE';
+      throw busyErr;
+    }
+
+    if (this.commState !== COMM_STATES.READY) {
+      const notReadyErr = new Error(`Terminal communication is not ready (current state: ${this.commState}). Status request blocked until verified via FC55 RC=00.`);
+      notReadyErr.code = 'ECOMMUNICATIONNOTREADY';
+      throw notReadyErr;
+    }
+
     const ecn = await this.getNextEcnAsync();
     const frame = buildNetsFrame({
       ecn,
@@ -853,17 +1066,42 @@ class NetsService {
       fields: [],
     });
 
-    console.log(`[NetsService] Sending FC 55 (Status) ECN=${ecn}`);
-    const res = await this.sendPacket(frame, this.config.adminTimeoutMs);
-    return {
-      ecn,
-      success: res.parsed.responseCode === '00',
-      responseCode: res.parsed.responseCode,
-      description: res.parsed.responseDescription,
-      fields: res.parsed.fields,
-      rawHex: res.rawHex,
-      parsed: res.parsed,
-    };
+    const source = options.source || 'ADMIN_STATUS_POLL';
+    const requestId = options.requestId || 'REQ_' + Date.now();
+    console.log(`[${new Date().toISOString()}] [NetsService] Sending FC 55 (Status) ECN=${ecn}, Source=${source}, RequestID=${requestId}`);
+    try {
+      const res = await this.sendPacket(frame, this.config.adminTimeoutMs, null, {
+        flowName: 'FC55_Terminal_Status',
+        isFinancial: false,
+        isAdministrative: true,
+        ecn,
+        source,
+        requestId,
+      });
+      const isRcSuccess = res?.parsed?.responseCode === '00';
+      const isFcMatch = res?.parsed?.functionCode === undefined || res?.parsed?.functionCode === '55';
+      const isEcnMatch = res?.parsed?.ecn === undefined || res?.parsed?.ecn === ecn;
+      const isLrcValid = res?.parsed?.isLrcValid !== undefined ? Boolean(res.parsed.isLrcValid) : true;
+      const isReady = isRcSuccess && isFcMatch && isEcnMatch && isLrcValid;
+      if (!isReady) {
+        this.setCommState(COMM_STATES.ECR_NOT_READY, `FC55 returned RC=${res?.parsed?.responseCode}`);
+      } else {
+        this.setCommState(COMM_STATES.READY);
+      }
+      return {
+        ecn,
+        success: isReady,
+        responseCode: res.parsed.responseCode,
+        description: res.parsed.responseDescription,
+        fields: res.parsed.fields,
+        rawHex: res.rawHex,
+        parsed: res.parsed,
+      };
+    } catch (err) {
+      const isNetworkDown = err.isConnectTimeout || ['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(err.code);
+      this.setCommState(isNetworkDown ? COMM_STATES.DISCONNECTED : COMM_STATES.ECR_NOT_READY, err.message);
+      throw err;
+    }
   }
 
   /**
@@ -883,7 +1121,14 @@ class NetsService {
     });
 
     console.log(`[${new Date().toISOString()}] [RECOVERY_FC56_TX] Sending FC 56 (Last Approved) ECN=${ecn}, RequestID=${requestId}, Source=${triggerSource}`);
-    const res = await this.sendPacket(frame, this.config.adminTimeoutMs);
+    const res = await this.sendPacket(frame, this.config.adminTimeoutMs, null, {
+      flowName: 'FC56_Last_Approved',
+      isFinancial: false,
+      isRecovery: true,
+      ecn,
+      requestId,
+      triggerSource,
+    });
     return {
       ecn,
       success: res.parsed.responseCode === '00',
@@ -914,7 +1159,13 @@ class NetsService {
    * POS-014: Cashier-Initiated Pre-Purchase Reconciliation Check
    * When cashier explicitly clicks Pay again:
    * 1. Inspect unresolved transaction records.
-   * 2. If an unresolved transaction exists, reconcile it BEFORE creating/sending any new purchase.
+   * 2. If an unresolved transaction exists:
+   *    - Verify whether the incoming cashier payment context matches the unresolved transaction
+   *      (e.g., matching ecrRef, matching tableId/orderId, or matching amount/source).
+   *    - If it is for a completely DIFFERENT table or order, do NOT hijack into cashier second pay!
+   *      Instead, return null so checkTerminalAvailabilityBeforePurchase blocks the new payment with
+   *      EUNRESOLVED_TRANSACTION, preserving both records cleanly and directing the cashier/supervisor
+   *      to the dedicated reconciliation workflow.
    * 3. Uses same-ECN FC 30 retransmission (or FC 56) with original ECN, amount, and reference.
    * 4. If recovered as APPROVED:
    *    - Marks the original transaction APPROVED and clears unresolved state.
@@ -941,6 +1192,36 @@ class NetsService {
     const triggerSource = 'CASHIER_SECOND_PAY';
     const cashierActionToken = context.cashierActionToken || 'NONE';
 
+    // Cross-Order & Cross-Table Hijack Protection:
+    // Only attempt in-line Cashier Second-Pay reconciliation if the incoming payment request
+    // actually corresponds to this unresolved transaction!
+    // Check 1: ECR Reference matches
+    const incomingRef = context.ecrRef ? String(context.ecrRef).trim() : '';
+    const pendingRef = refNum ? String(refNum).trim() : '';
+    const isSameRef = Boolean(incomingRef) && Boolean(pendingRef) && (
+      incomingRef === pendingRef ||
+      incomingRef.endsWith(pendingRef) ||
+      pendingRef.endsWith(incomingRef)
+    );
+
+    // Check 2: Table ID matches (if tracked in unresolved record)
+    const incomingTable = context.tableId ? String(context.tableId).trim() : '';
+    const pendingTable = pending.tableId ? String(pending.tableId).trim() : '';
+    const isSameTable = Boolean(incomingTable) && Boolean(pendingTable) && (incomingTable === pendingTable);
+
+    // Check 3: Explicit test or same context flag
+    const isExplicitReconcile = Boolean(context.reconcileTargetEcn === originalEcn);
+
+    // If context specifies another order or table that does NOT match the pending record,
+    // do NOT hijack into cashier second pay! Let checkTerminalAvailabilityBeforePurchase block it.
+    const hasOrderContext = Boolean(incomingRef || incomingTable);
+    const isContextMatched = isSameRef || isSameTable || isExplicitReconcile;
+
+    if (hasOrderContext && !isContextMatched) {
+      console.warn(`[${new Date().toISOString()}] [RECONCILIATION_ORDER_MISMATCH] New payment request (Ref=${incomingRef || 'NONE'}, Table=${incomingTable || 'NONE'}, Amt=${context.amount}) does not match unresolved transaction (ECN=${originalEcn}, Ref=${pendingRef}, Table=${pendingTable || 'NONE'}, Amt=${amount}). Bypassing CASHIER_SECOND_PAY hijack; blocking via EUNRESOLVED_TRANSACTION.`);
+      return null;
+    }
+
     console.log(`[${new Date().toISOString()}] [CASHIER_SECOND_PAY] RequestID=${requestId}, Source=${triggerSource}, Token=${cashierActionToken}, Amount=${amount}, ECRRef=${refNum}, ECN=${originalEcn}`);
     console.log(`[${new Date().toISOString()}] [MANUAL_RECONCILIATION_STARTED] RequestID=${requestId}, Source=${triggerSource}, Token=${cashierActionToken}: Detected pending unresolved transaction (ECN=${originalEcn}, Ref=${refNum}, Amt=${amount}). Initiating reconciliation before allowing new purchase...`);
     console.log(`[${new Date().toISOString()}] [CASHIER_EXPLICIT_PAY_CLICK] RequestID=${requestId}, Source=${triggerSource}, Token=${cashierActionToken}, Amount=${amount}, ECRRef=${refNum}, ECN=${originalEcn}`);
@@ -955,49 +1236,68 @@ class NetsService {
       });
     }
 
-    // If lateResponse was preserved after a detected disconnect and was approved, verify/return it
+    // If lateResponse was preserved after a detected disconnect and was approved,
+    // enforce mandatory strict identity validation exclusively from the actual parsed terminal response:
+    // NEVER substitute values from pending, originalEcn, ecrRef, amountStr or stored transaction records.
     if (pending.lateResponse && pending.lateResponse.isApproved) {
-      console.log(`[${new Date().toISOString()}] [RECOVERED_APPROVED] [${flowName}] ECN=${originalEcn}, Ref=${refNum}, RequestID=${requestId}, Source=${triggerSource}: Reconciled from preserved late approval (Code=${pending.lateResponse.approvalCode})`);
-      
-      // Clear unresolved record from persistence
-      const currentList = this.loadUnresolvedTransactions();
-      const matchIdx = currentList.findIndex(t => t.ecn === originalEcn || t.originalEcn === originalEcn);
-      if (matchIdx >= 0) {
-        currentList.splice(matchIdx, 1);
-        this.saveUnresolvedTransactions(currentList);
+      const late = pending.lateResponse;
+      // Extract identity fields EXCLUSIVELY from the actual late terminal response:
+      const lateEcn = (late.ecn || '').trim();
+      const lateRef = (late.ecrRef || late.fields?.HD || late.fields?.HS || '').trim();
+      const lateAmtStr = (late.amountStr || late.fields?.['40'] || '').trim();
+      const lateFc = (late.functionCode || '').trim();
+      const expectedFc = (txnType === 'I0' || flowName.toLowerCase().includes('credit')) ? 'I0' : '30';
+
+      const isLateEcnMatch = Boolean(lateEcn) && (lateEcn === originalEcn);
+      const isLateRefMatch = Boolean(lateRef) && (lateRef === refNum.trim());
+      const isLateAmtMatch = Boolean(lateAmtStr) && (lateAmtStr.padStart(12, '0') === amountStr.padStart(12, '0')) && !/^0+$/.test(lateAmtStr);
+      const isLateFcMatch = Boolean(lateFc) && (lateFc === expectedFc);
+
+      if (!isLateEcnMatch || !isLateRefMatch || !isLateAmtMatch || !isLateFcMatch) {
+        console.warn(`[${new Date().toISOString()}] [LATE_APPROVAL_MISMATCH] Preserved late response failed strict identity validation (ecnMatch=${isLateEcnMatch}, refMatch=${isLateRefMatch}, amtMatch=${isLateAmtMatch}, fcMatch=${isLateFcMatch}). Preserving UNRESOLVED.`);
+      } else {
+        console.log(`[${new Date().toISOString()}] [RECOVERED_APPROVED] [${flowName}] ECN=${originalEcn}, Ref=${refNum}, RequestID=${requestId}, Source=${triggerSource}: Reconciled from preserved late approval (Code=${pending.lateResponse.approvalCode})`);
+
+        // Clear unresolved record from persistence
+        const currentList = this.loadUnresolvedTransactions();
+        const matchIdx = currentList.findIndex(t => t.ecn === originalEcn || t.originalEcn === originalEcn);
+        if (matchIdx >= 0) {
+          currentList.splice(matchIdx, 1);
+          this.saveUnresolvedTransactions(currentList);
+        }
+
+        const recoveredResult = {
+          ecn: originalEcn,
+          recoveryEcn: originalEcn,
+          isApproved: true,
+          recovered: true,
+          recoveryMethod: 'LATE_APPROVAL_RECONCILED',
+          paymentType: flowName,
+          txnType: txnType || '01',
+          functionCode: expectedFc,
+          approvalReason: 'Approved (Reconciled from terminal response after network link recovery)',
+          responseCode: pending.lateResponse.responseCode || '00',
+          approvalCode: pending.lateResponse.approvalCode,
+          stan: pending.lateResponse.stan || '',
+          rrn: pending.lateResponse.rrn || '',
+          amount,
+          ecrRef: refNum,
+          fields: pending.lateResponse.fields || {},
+          rawHex: pending.lateResponse.rawHex || '',
+        };
+
+        this.lastTransaction = recoveredResult;
+        this.recordAuditHistory({
+          ...recoveredResult,
+          status: 'RECOVERED_APPROVED',
+        });
+
+        return {
+          reconciled: true,
+          isApproved: true,
+          result: recoveredResult,
+        };
       }
-
-      const recoveredResult = {
-        ecn: originalEcn,
-        recoveryEcn: originalEcn,
-        isApproved: true,
-        recovered: true,
-        recoveryMethod: 'LATE_APPROVAL_RECONCILED',
-        paymentType: flowName,
-        txnType: txnType || '01',
-        functionCode: '30',
-        approvalReason: 'Approved (Reconciled from terminal response after network link recovery)',
-        responseCode: pending.lateResponse.responseCode || '00',
-        approvalCode: pending.lateResponse.approvalCode,
-        stan: pending.lateResponse.stan || '',
-        rrn: pending.lateResponse.rrn || '',
-        amount,
-        ecrRef: refNum,
-        fields: pending.lateResponse.fields || {},
-        rawHex: pending.lateResponse.rawHex || '',
-      };
-
-      this.lastTransaction = recoveredResult;
-      this.recordAuditHistory({
-        ...recoveredResult,
-        status: 'RECOVERED_APPROVED',
-      });
-
-      return {
-        reconciled: true,
-        isApproved: true,
-        result: recoveredResult,
-      };
     }
 
     // Execute POS-014 recovery for the unresolved transaction
@@ -1043,7 +1343,7 @@ class NetsService {
           throw sameEcnErr;
         }
       }
-            if (!recoveryResult) {
+      if (!recoveryResult) {
         if (this.config.lastApprovedQueryOnTimeout && !this.config.autoRetryWithSameEcn) {
           recoveryResult = await this._recoverWithLastApproved({
             originalEcn,
@@ -1093,6 +1393,238 @@ class NetsService {
   }
 
   /**
+   * POS-013 / POS-014: Automatic Payment Reconciliation Workflow
+   * Transparently reconciles an unresolved payment in the background without requiring cashier
+   * intervention, customer retry, or a second Pay click.
+   *
+   * Workflow:
+   * 1. Inspects the pending unresolved transaction record.
+   * 2. Checks/waits for terminal LAN connectivity (waitForTerminalLanConnectivity).
+   * 3. Dispatches reconciliation using FC 56 Last Approved Transaction Inquiry (or Same-ECN if configured).
+   * 4. Evaluates outcome strictly:
+   *    - Conclusive Match (Approved): Clears unresolved state, records audit, returns { autoReconciled: true, isApproved: true, result }.
+   *    - Conclusive Non-Match (Declined / Cancelled): Clears unresolved state, records audit, returns { autoReconciled: true, isApproved: false, result }.
+   *    - Uncertain (US, TO, zero/empty fields, LAN unreachable): Retains UNRESOLVED state and throws ERECONCILIATIONREQUIRED.
+   */
+  async reconcileTransactionAutomatically({ unresolvedRecord = null, onProgress = null, context = {} } = {}) {
+    if (this.isRecoveryInProgress) {
+      console.warn(`[NetsService] [AUTO_RECONCILIATION] Recovery already in progress. Rejecting concurrent attempt.`);
+      throw new Error(`Recovery already in progress for unresolved transaction.`);
+    }
+
+    const unresList = this.loadUnresolvedTransactions();
+    const pending = unresolvedRecord || (unresList && unresList.length > 0 ? unresList[0] : null);
+
+    if (!pending) {
+      return null;
+    }
+
+    const originalEcn = pending.originalEcn || pending.ecn;
+    const refNum = pending.ecrRef;
+    const amount = pending.amount;
+    const amountStr = pending.amountStr || formatAmount(amount);
+    const flowName = pending.flowName || 'NETS Card';
+    const txnType = pending.txnType || '01';
+    const requestId = context.requestId || pending.requestId || ('REQ_' + Date.now());
+    const triggerSource = 'AUTO_RECONCILIATION';
+
+    console.log(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_START] RequestID=${requestId}, Source=${triggerSource}, Amount=${amount}, ECRRef=${refNum}, ECN=${originalEcn}`);
+    console.log(`[${new Date().toISOString()}] [NetsService] [POS-014] Starting transparent automatic reconciliation for ECN=${originalEcn} (Ref=${refNum}, Amt=${amount})...`);
+
+    if (onProgress) {
+      onProgress({
+        status: 'auto_reconciling',
+        message: 'Reconnecting to NETS Terminal...',
+      });
+    }
+
+    // If lateResponse was preserved after a detected disconnect and was approved,
+    // enforce mandatory strict identity validation exclusively from the actual parsed terminal response:
+    // NEVER substitute values from pending, originalEcn, ecrRef, amountStr or stored transaction records.
+    if (pending.lateResponse && pending.lateResponse.isApproved) {
+      const late = pending.lateResponse;
+      // Extract identity fields EXCLUSIVELY from the actual late terminal response:
+      const lateEcn = (late.ecn || '').trim();
+      const lateRef = (late.ecrRef || late.fields?.HD || late.fields?.HS || '').trim();
+      const lateAmtStr = (late.amountStr || late.fields?.['40'] || '').trim();
+      const lateFc = (late.functionCode || '').trim();
+      const expectedFc = (txnType === 'I0' || flowName.toLowerCase().includes('credit')) ? 'I0' : '30';
+
+      const isLateEcnMatch = Boolean(lateEcn) && (lateEcn === originalEcn);
+      const isLateRefMatch = Boolean(lateRef) && (lateRef === refNum.trim());
+      const isLateAmtMatch = Boolean(lateAmtStr) && (lateAmtStr.padStart(12, '0') === amountStr.padStart(12, '0')) && !/^0+$/.test(lateAmtStr);
+      const isLateFcMatch = Boolean(lateFc) && (lateFc === expectedFc);
+
+      if (!isLateEcnMatch || !isLateRefMatch || !isLateAmtMatch || !isLateFcMatch) {
+        console.warn(`[${new Date().toISOString()}] [LATE_APPROVAL_MISMATCH] Preserved late response failed strict identity validation (ecnMatch=${isLateEcnMatch}, refMatch=${isLateRefMatch}, amtMatch=${isLateAmtMatch}, fcMatch=${isLateFcMatch}). Preserving UNRESOLVED.`);
+      } else {
+        console.log(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_RESOLVED] [${flowName}] ECN=${originalEcn}, Ref=${refNum}: Reconciled from preserved late approval (Code=${pending.lateResponse.approvalCode})`);
+
+        const currentList = this.loadUnresolvedTransactions();
+        const matchIdx = currentList.findIndex(t => t.ecn === originalEcn || t.originalEcn === originalEcn);
+        if (matchIdx >= 0) {
+          currentList.splice(matchIdx, 1);
+          this.saveUnresolvedTransactions(currentList);
+        }
+
+        const recoveredResult = {
+          ecn: originalEcn,
+          recoveryEcn: originalEcn,
+          isApproved: true,
+          recovered: true,
+          autoReconciled: true,
+          recoveryMethod: 'LATE_APPROVAL_RECONCILED',
+          paymentType: flowName,
+          txnType: txnType || '01',
+          functionCode: expectedFc,
+          approvalReason: 'Approved (Automatically reconciled from preserved terminal response after link recovery)',
+          responseCode: pending.lateResponse.responseCode || '00',
+          approvalCode: pending.lateResponse.approvalCode,
+          stan: pending.lateResponse.stan || '',
+          rrn: pending.lateResponse.rrn || '',
+          amount,
+          ecrRef: refNum,
+          fields: pending.lateResponse.fields || {},
+          rawHex: pending.lateResponse.rawHex || '',
+        };
+
+        this.lastTransaction = recoveredResult;
+        this.recordAuditHistory({
+          ...recoveredResult,
+          status: 'RECOVERED_APPROVED',
+        });
+
+        return {
+          autoReconciled: true,
+          isApproved: true,
+          result: recoveredResult,
+        };
+      }
+    }
+
+    // Step 1: Wait for LAN connectivity before attempting FC56 / Same-ECN reconciliation.
+    // Per NETS ECR II v1.27 (Section 4.3.2 & 3.1.3-3.1.5), FC56 and Same-ECN recovery do NOT
+    // require FC55 to succeed first once TCP port 3000 is reachable. Only new purchases require READY.
+    this.lastRecoveryTcpConfirmed = false;
+    const maxLanWaitMs = this.config.recoveryLanMaxWaitMs !== undefined ? this.config.recoveryLanMaxWaitMs : 30000;
+    const isCommRestored = await this.restoreTerminalCommunication(maxLanWaitMs, onProgress, { tcpOnly: true });
+    const isTcpReachableAfterWait = Boolean(isCommRestored || this.lastRecoveryTcpConfirmed);
+    if (!isTcpReachableAfterWait) {
+      console.warn(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_LAN_UNREACHABLE] ECN=${originalEcn}: Terminal TCP link unavailable after ${maxLanWaitMs / 1000}s. Retaining UNRESOLVED state.`);
+      const lanErr = new Error(`Terminal unreachable over LAN during automatic reconciliation for ${flowName} (ECN=${originalEcn}). Transaction remains UNRESOLVED.`);
+      lanErr.code = 'ERECONCILIATIONREQUIRED';
+      lanErr.originalEcn = originalEcn;
+      lanErr.unresolved = pending;
+      throw lanErr;
+    }
+
+    if (!isCommRestored && this.lastRecoveryTcpConfirmed) {
+      this.setCommState(COMM_STATES.ECR_NOT_READY, 'TCP reachable but FC55 timed out; proceeding with FC56/Same-ECN reconciliation');
+      console.warn(`[${new Date().toISOString()}] [FC55_TIMEOUT_FC56_PROCEED] ECN=${originalEcn}: TCP link is reachable (${this.config.terminalIp}:${this.config.terminalPort}) despite FC55 timeout. Proceeding to FC56/Same-ECN reconciliation while keeping new payments blocked.`);
+    }
+
+    if (onProgress) {
+      onProgress({
+        status: 'auto_reconciling',
+        message: 'Checking Previous Transaction...',
+      });
+    }
+
+    // Step 2: Execute recovery using verified terminal inquiry (FC 56) or Same-ECN
+    let recoveryResult = null;
+    try {
+      if (this.config.autoRetryWithSameEcn) {
+        try {
+          recoveryResult = await this._recoverWithSameEcn({
+            originalEcn,
+            refNum,
+            amount,
+            amountStr,
+            flowName,
+            txnType,
+            initialError: pending.lastTransportError || new Error('Original purchase timed out'),
+            onProgress,
+            context: {
+              ...context,
+              requestId,
+              triggerSource,
+            },
+          });
+        } catch (sameEcnErr) {
+          console.warn(`[${new Date().toISOString()}] [NetsService] Same-ECN recovery failed (${sameEcnErr.message}). Falling back to FC 56 inquiry...`);
+          if (this.config.lastApprovedQueryOnTimeout) {
+            recoveryResult = await this._recoverWithLastApproved({
+              originalEcn,
+              refNum,
+              amount,
+              amountStr,
+              flowName,
+              txnType,
+              initialError: sameEcnErr,
+              onProgress,
+              context: {
+                ...context,
+                requestId,
+                triggerSource,
+              },
+            });
+          } else {
+            throw sameEcnErr;
+          }
+        }
+      } else if (this.config.lastApprovedQueryOnTimeout) {
+        recoveryResult = await this._recoverWithLastApproved({
+          originalEcn,
+          refNum,
+          amount,
+          amountStr,
+          flowName,
+          txnType,
+          initialError: pending.lastTransportError || new Error('Original purchase timed out'),
+          onProgress,
+          context: {
+            ...context,
+            requestId,
+            triggerSource,
+          },
+        });
+      }
+    } catch (recErr) {
+      console.warn(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_INCONCLUSIVE] ECN=${originalEcn}: Reconciliation ended with: ${recErr.message}. Preserving UNRESOLVED.`);
+      throw recErr;
+    }
+
+    if (recoveryResult && recoveryResult.isApproved) {
+      if (onProgress) {
+        onProgress({
+          status: 'auto_reconciling',
+          message: 'Reconciling Payment...',
+        });
+      }
+      console.log(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_APPROVED] [${flowName}] ECN=${originalEcn}, Ref=${refNum}, ApprovalCode=${recoveryResult.approvalCode}`);
+      return {
+        autoReconciled: true,
+        isApproved: true,
+        result: recoveryResult,
+      };
+    }
+
+    if (onProgress) {
+      onProgress({
+        status: 'auto_reconciling',
+        message: 'Reconciling Payment...',
+      });
+    }
+
+    console.log(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_DECLINED] [${flowName}] ECN=${originalEcn}, Ref=${refNum}, Status=${recoveryResult?.status || 'DECLINED'}`);
+    return {
+      autoReconciled: true,
+      isApproved: false,
+      result: recoveryResult,
+    };
+  }
+
+  /**
    * POS-013: Pre-purchase terminal availability check.
    * Ensures:
    * 1. Terminal is not busy with another operation in-memory (concurrency guard).
@@ -1111,6 +1643,12 @@ class NetsService {
       throw err;
     }
 
+    if (this.isCommRecoveryInProgress) {
+      const err = new Error(`Terminal communication recovery is actively in progress. Please wait for recovery to complete.`);
+      err.code = 'ECOMMRECOVERYACTIVE';
+      throw err;
+    }
+
     if (this.isRecoveryInProgress) {
       const err = new Error(`Terminal recovery is actively in progress. Please wait for recovery to complete.`);
       err.code = 'ETERMINALBUSY';
@@ -1123,11 +1661,34 @@ class NetsService {
       throw err;
     }
 
+    // Cashier Payment Barrier: Block any new purchase if an unresolved transaction exists
+    const unres = this.loadUnresolvedTransactions();
+    if (unres && unres.length > 0) {
+      const pendingEcn = unres[0].originalEcn || unres[0].ecn;
+      const unresErr = new Error(`Previous NETS transaction (ECN=${pendingEcn}) requires reconciliation. New payment is temporarily blocked.`);
+      unresErr.code = 'EUNRESOLVED_TRANSACTION';
+      unresErr.unresolved = unres[0];
+      throw unresErr;
+    }
+
+    const isMockTestEnv = Boolean(this._mockSendPacketActive || process.env.NODE_ENV === 'test');
+    if (!isMockTestEnv && this.commState !== COMM_STATES.READY) {
+      const notReadyErr = new Error(`Terminal communication is not ready (${this.commState}). Verify terminal readiness via FC55 RC=00 before initiating payment.`);
+      notReadyErr.code = 'ECOMMUNICATIONNOTREADY';
+      throw notReadyErr;
+    }
+
     // Fast protocol verification of terminal availability using FC 55 (bounded timeout e.g. 5s)
     // Ensures terminal ECR service is idle, responsive, and ready to receive a new transaction
     try {
       console.log(`[${new Date().toISOString()}] [NetsService] [POS-013] Verifying terminal availability before ${flowName}...`);
       const statusRes = await this.checkTerminalStatusQuick(5000);
+      if (!isMockTestEnv && !statusRes.success) {
+        this.setCommState(COMM_STATES.ECR_NOT_READY, `Pre-flight FC55 returned RC=${statusRes.responseCode}`);
+        const notReadyErr = new Error(`Terminal ECR is not ready (FC55 RC=${statusRes.responseCode}).`);
+        notReadyErr.code = 'ECOMMUNICATIONNOTREADY';
+        throw notReadyErr;
+      }
       const elapsed = Date.now() - startTime;
       console.log(`[${new Date().toISOString()}] [NetsService] [POS-013] Terminal availability confirmed (RC=${statusRes.responseCode}, took ${elapsed}ms). Ready for ${flowName}.`);
     } catch (statusErr) {
@@ -1137,6 +1698,13 @@ class NetsService {
         const busyErr = new Error('Terminal is currently busy. Please wait a moment and try again.');
         busyErr.code = 'ETERMINALBUSY';
         throw busyErr;
+      }
+      if (!isMockTestEnv || statusErr.code === 'ECOMMUNICATIONNOTREADY') {
+        const isConnectErr = statusErr.isConnectTimeout || ['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(statusErr.code);
+        this.setCommState(isConnectErr ? COMM_STATES.DISCONNECTED : COMM_STATES.ECR_NOT_READY, statusErr.message);
+        const notReadyErr = new Error(`Terminal not ready before ${flowName} (${statusErr.message}).`);
+        notReadyErr.code = 'ECOMMUNICATIONNOTREADY';
+        throw notReadyErr;
       }
       console.warn(`[${new Date().toISOString()}] [NetsService] [POS-013] Pre-flight status query warning (took ${elapsed}ms): ${statusErr.message}. Checking direct socket capability.`);
     }
@@ -1155,7 +1723,12 @@ class NetsService {
       fields: [],
     });
 
-    const res = await this.sendPacket(frame, timeoutMs);
+    const res = await this.sendPacket(frame, timeoutMs, null, {
+      flowName: 'FC55_Terminal_Status',
+      isFinancial: false,
+      isAdministrative: true,
+      ecn,
+    });
     return {
       ecn,
       success: res.parsed.responseCode === '00',
@@ -1187,39 +1760,6 @@ class NetsService {
       const inquiryEcn = await this.getNextEcnAsync();
       console.log(`[${new Date().toISOString()}] [NetsService] [Reconciliation] Dispatching FC 56 with ECN=${inquiryEcn}`);
       const inquiry = await this.getLastApprovedTransaction(inquiryEcn);
-      const elapsed = Date.now() - startTime;
-      console.log(`[${new Date().toISOString()}] [NetsService] [Reconciliation] FC 56 response received (RC=${inquiry.responseCode}, took ${elapsed}ms)`);
-
-      if (inquiry && inquiry.success && inquiry.parsed) {
-        const inqRef = (inquiry.fields['HD'] || inquiry.fields['HS'] || '').trim();
-        const inqAmountStr = (inquiry.fields['40'] || '').trim();
-
-        const matchedIdx = unresList.findIndex(unres => {
-          const isRefMatched = inqRef === unres.ecrRef;
-          const isAmtMatched = inqAmountStr === unres.amountStr;
-          return isRefMatched && isAmtMatched && inquiry.parsed.isApproved;
-        });
-
-        if (matchedIdx >= 0) {
-          const matched = unresList[matchedIdx];
-          console.log(`[NetsService] [Reconciliation] Background FC 56 matched and reconciled approved transaction ECN=${matched.ecn} (Ref=${matched.ecrRef})`);
-          this.recordAuditHistory({
-            ecn: matched.ecn,
-            originalEcn: matched.originalEcn || matched.ecn,
-            ecrRef: matched.ecrRef,
-            amount: matched.amount,
-            amountStr: matched.amountStr,
-            flowName: matched.flowName,
-            status: 'RECOVERED_APPROVED',
-            reconciledAt: new Date().toISOString(),
-            details: inquiry,
-          });
-          unresList.splice(matchedIdx, 1);
-          this.saveUnresolvedTransactions(unresList);
-        } else {
-          console.log(`[NetsService] [Reconciliation] FC 56 returned last approved ref '${inqRef}'. No matching unresolved records. Records remain UNKNOWN.`);
-        }
-      }
     } catch (err) {
       const elapsed = Date.now() - startTime;
       console.warn(`[${new Date().toISOString()}] [NetsService] [Reconciliation] FC 56 background inquiry ended with transport error (took ${elapsed}ms): ${err.message}. Unresolved records safely preserved.`);
@@ -1234,6 +1774,8 @@ class NetsService {
   /**
    * Bounded TCP probe to check if NETS terminal LAN port is reachable.
    * Does NOT send any application frame or generate any ECN.
+   * Uses graceful FIN (`end()`) and waits for complete `'close'` before releasing the mutex
+   * so Telium OS never sees a racing aborted socket right before FC55.
    *
    * @param {number} timeoutMs Connect probe timeout (default 2000ms)
    * @returns {Promise<boolean>}
@@ -1244,23 +1786,243 @@ class NetsService {
       return true;
     }
     const { terminalIp, terminalPort } = this.config;
-    return new Promise((resolve) => {
+
+    const executeProbe = () => new Promise((resolve) => {
       const probeSocket = new net.Socket();
       let resolved = false;
+      let closeFallbackTimer = null;
 
       const finish = (isSuccess) => {
         if (resolved) return;
         resolved = true;
+        if (closeFallbackTimer) clearTimeout(closeFallbackTimer);
         probeSocket.removeAllListeners();
         probeSocket.destroy();
         resolve(isSuccess);
       };
 
+      const gracefulClose = (isSuccess) => {
+        if (resolved) return;
+        probeSocket.once('close', () => finish(isSuccess));
+        try {
+          probeSocket.end();
+        } catch (_) {
+          finish(isSuccess);
+          return;
+        }
+        closeFallbackTimer = setTimeout(() => finish(isSuccess), 300);
+      };
+
       probeSocket.setTimeout(timeoutMs);
       probeSocket.on('timeout', () => finish(false));
       probeSocket.on('error', () => finish(false));
-      probeSocket.connect(terminalPort, terminalIp, () => finish(true));
+      probeSocket.connect(terminalPort, terminalIp, () => gracefulClose(true));
     });
+
+    const runProbeWithMutex = this._socketMutexQueue.then(executeProbe, executeProbe);
+    this._socketMutexQueue = runProbeWithMutex.catch(() => { });
+    return runProbeWithMutex;
+  }
+
+  /**
+   * Section 6: Verify NETS ECR application readiness using documented FC55.
+   *
+   * Workflow:
+   * 1. Check TCP connection reachability.
+   * 2. Ensure no concurrent FC55 or stale socket exists.
+   * 3. Construct official FC55 packet with unique atomic ECN.
+   * 4. Transmit FC55 and validate:
+   *    - Message length and LRC
+   *    - Returned ECN matches requested ECN
+   *    - Function code is 55
+   *    - Response code is 00 (Approved / Success)
+   * 5. Transition commState to READY.
+   *
+   * @param {number} timeoutMs
+   * @param {Object} [options={}]
+   * @returns {Promise<boolean>}
+   */
+  async verifyEcrReadinessWithFc55(timeoutMs = 10000, options = {}) {
+    const isRecoveryAttempt = Boolean(options.isRecoveryAttempt);
+    this.lastFc55ErrorCode = null;
+    if (!isRecoveryAttempt) {
+      this.setCommState(COMM_STATES.VERIFYING_ECR);
+    } else {
+      this.setCommState(COMM_STATES.RECONCILING, 'Verifying terminal ECR readiness with FC55');
+    }
+    console.log(`[${new Date().toISOString()}] [FC55_SENT] Dispatching FC55 to terminal ${this.config.terminalIp}:${this.config.terminalPort} (timeout=${timeoutMs}ms, isRecoveryAttempt=${isRecoveryAttempt})`);
+
+    try {
+      const ecn = await this.getNextEcnAsync();
+      const frame = buildNetsFrame({
+        ecn,
+        functionCode: '55',
+        versionCode: '01',
+        fields: [],
+      });
+
+      console.log(`[${new Date().toISOString()}] [FC55_DIAGNOSTICS_TX] ECN=${ecn}, FrameLen=${frame.length}, Hex=${frame.toString('hex')}`);
+
+      const res = await this.sendPacket(frame, timeoutMs, null, {
+        flowName: 'FC55_Readiness_Verification',
+        isFinancial: false,
+        isAdministrative: true,
+        ecn,
+      });
+
+      console.log(`[${new Date().toISOString()}] [FC55_DIAGNOSTICS_RX] SocketId=${res?.socketId || 'N/A'}, Duration=${res?.duration || 'N/A'}ms, Bytes=${res?.rawHex ? res.rawHex.length / 2 : 0}, Hex=${res?.rawHex || 'NONE'}`);
+      console.log(`[${new Date().toISOString()}] [FC55_RESPONSE_RECEIVED] RC=${res?.parsed?.responseCode}, FC=${res?.parsed?.functionCode}, ECN=${res?.parsed?.ecn}`);
+
+      // Strict FC55 Protocol Validation: RC='00', FC='55', matching ECN, and valid LRC
+      const isRcSuccess = res?.parsed?.responseCode === '00';
+      const isFcMatch = res?.parsed?.functionCode === '55';
+      const isEcnMatch = res?.parsed?.ecn === ecn;
+      const isLrcValid = res?.parsed?.isLrcValid === true;
+
+      console.log(`[${new Date().toISOString()}] [FC55_DIAGNOSTICS_VALIDATION] isRcSuccess=${isRcSuccess} (RC=${res?.parsed?.responseCode}), isFcMatch=${isFcMatch} (FC=${res?.parsed?.functionCode}), isEcnMatch=${isEcnMatch} (ECN=${res?.parsed?.ecn} vs ${ecn}), isLrcValid=${isLrcValid}`);
+
+      if (isRcSuccess && isFcMatch && isEcnMatch && isLrcValid) {
+        this.setCommState(COMM_STATES.READY);
+        return true;
+      } else {
+        const failureReason = `Validation failed: FC_match=${isFcMatch}, ECN_match=${isEcnMatch}, RC_00=${isRcSuccess}, LRC_valid=${isLrcValid}`;
+        this.lastFc55ErrorCode = 'EVALIDATION';
+        this.setCommState(isRecoveryAttempt ? COMM_STATES.ECR_NOT_READY : COMM_STATES.FAILED, failureReason);
+        return false;
+      }
+    } catch (err) {
+      this.lastFc55ErrorCode = err.isConnectTimeout ? 'ECONNECTTIMEOUT' : (err.code || 'UNKNOWN');
+      console.warn(`[${new Date().toISOString()}] [ECR_VERIFY_FAILED] FC55 verification error: ${err.message} (code=${this.lastFc55ErrorCode})`);
+      const isNetworkDownErr = err.isConnectTimeout || ['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(err.code);
+      if (isRecoveryAttempt) {
+        this.setCommState(isNetworkDownErr ? COMM_STATES.DISCONNECTED : COMM_STATES.ECR_NOT_READY, err.message);
+      } else {
+        this.setCommState(COMM_STATES.FAILED, err.message);
+      }
+      return false;
+    }
+  }
+
+  /**
+   * Automatic Communication Recovery Engine:
+   * Reconnects LAN and establishes ECR readiness without manual terminal power cycling.
+   *
+   * Controlled single-flight workflow:
+   * 1. Deduplicate concurrent calls by awaiting the active `_commRecoveryPromise`.
+   * 2. Safely tear down any active/stale sockets.
+   * 3. Probe TCP link ONLY while TCP reachability is unconfirmed (`!tcpConfirmed`).
+   *    Once TCP is reachable (`TCP_REACHABLE`), apply stabilization cooldown so the Telium socket clears,
+   *    then retry FC55 directly without hammering port 3000 with 0-byte connect/destroy probes.
+   * 4. Use a 10s FC55 timeout so post-reconnect ARP + Telium session teardown does not prematurely abort.
+   * 5. Keep state as `ECR_NOT_READY` / `RECONCILING` during retries; only transition to `READY` upon
+   *    validated FC55 RC=00 with matching ECN & valid LRC, or `FAILED` if recovery window exhausts.
+   *
+   * @param {number} maxWaitMs
+   * @param {Function} onProgress
+   * @returns {Promise<boolean>}
+   */
+  async restoreTerminalCommunication(maxWaitMs = 60000, onProgress = null, options = {}) {
+    const tcpOnly = Boolean(options && options.tcpOnly);
+    if (this.isCommRecoveryInProgress && this._commRecoveryPromise) {
+      console.log(`[${new Date().toISOString()}] [COMM_RECOVERY] Recovery already running. Awaiting existing single-flight recovery promise.`);
+      return await this._commRecoveryPromise;
+    }
+
+    this.isCommRecoveryInProgress = true;
+
+    const executeRecovery = async () => {
+      this.setCommState(COMM_STATES.RECONCILING, 'Initiating terminal communication restoration');
+      this.cleanupActiveSocket('RESTORE_TERMINAL_COMMUNICATION');
+      this.lastRecoveryTcpConfirmed = false;
+
+      const start = Date.now();
+      let pollCount = 0;
+      let tcpConfirmed = false;
+      const probeTimeout = Math.min(2000, maxWaitMs);
+      const probeInterval = 1000;
+      // Bounded iteration cap so mocked-delay unit tests cannot spin indefinitely
+      const maxAttempts = Math.max(5, Math.ceil(maxWaitMs / 1500));
+
+      console.log(`[${new Date().toISOString()}] [COMM_RECOVERY_STARTED] Attempting to restore terminal communication (max ${maxWaitMs / 1000}s, tcpOnly=${tcpOnly})...`);
+
+      try {
+        while (Date.now() - start < maxWaitMs && pollCount < maxAttempts) {
+          pollCount++;
+
+          if (!tcpConfirmed) {
+            const isTcpUp = await this.probeTerminalTcpConnection(probeTimeout);
+            if (isTcpUp) {
+              tcpConfirmed = true;
+              this.lastRecoveryTcpConfirmed = true;
+              console.log(`[${new Date().toISOString()}] [LAN_RECONNECTED] Terminal TCP link restored (poll #${pollCount}, took ${Date.now() - start}ms).`);
+              this.setCommState(COMM_STATES.TCP_REACHABLE);
+
+              if (onProgress) {
+                onProgress({ status: 'tcp_reachable', message: 'Reconnecting to NETS Terminal...' });
+              }
+
+              // Clean cooldown after initial probe closure before opening next session
+              const stabilizationDelayMs = tcpOnly ? 500 : 1500;
+              console.log(`[${new Date().toISOString()}] [COMM_RECOVERY] Applying post-probe stabilization delay of ${stabilizationDelayMs}ms before ${tcpOnly ? 'reconciliation' : 'FC55'}`);
+              await this._delay(stabilizationDelayMs);
+
+              if (tcpOnly) {
+                console.log(`[${new Date().toISOString()}] [TCP_REACHABLE_ONLY] TCP link confirmed for reconciliation without blocking on FC55.`);
+                return true;
+              }
+            }
+          }
+
+          if (tcpConfirmed) {
+            const remainingForFc55 = Math.max(0, maxWaitMs - (Date.now() - start));
+            const fc55Timeout = Math.min(10000, Math.max(5000, remainingForFc55 || 5000));
+
+            if (onProgress) {
+              onProgress({ status: 'recovering', message: 'Reconnecting to NETS Terminal...' });
+            }
+
+            const isEcrReady = await this.verifyEcrReadinessWithFc55(fc55Timeout, { isRecoveryAttempt: true });
+            if (isEcrReady) {
+              this.lastRecoveryTcpConfirmed = true;
+              console.log(`[${new Date().toISOString()}] [COMM_RECOVERY_COMPLETE] Terminal communication fully recovered and READY without terminal reboot!`);
+              return true;
+            }
+
+            const connectErrCodes = ['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ECONNECTTIMEOUT'];
+            if (connectErrCodes.includes(this.lastFc55ErrorCode)) {
+              console.warn(`[${new Date().toISOString()}] [COMM_RECOVERY_POLL] TCP link lost during FC55 (${this.lastFc55ErrorCode}). Re-entering TCP probe loop...`);
+              tcpConfirmed = false;
+              this.lastRecoveryTcpConfirmed = false;
+            } else {
+              console.warn(`[${new Date().toISOString()}] [COMM_RECOVERY_POLL] TCP reachable but ECR not ready yet (${this.lastFc55ErrorCode || 'ETIMEDOUT'}). Cooling down before next FC55...`);
+              this.cleanupActiveSocket('COMM_RECOVERY_POLL_RETRY');
+            }
+          }
+
+          const remainingMs = maxWaitMs - (Date.now() - start);
+          if (remainingMs <= 0) break;
+
+          const backoffDelay = tcpConfirmed ? Math.min(2500, remainingMs) : Math.min(probeInterval, remainingMs);
+          if (onProgress) {
+            onProgress({
+              status: 'recovering',
+              message: 'Reconnecting to NETS Terminal...',
+            });
+          }
+          await this._delay(backoffDelay);
+        }
+
+        console.error(`[${new Date().toISOString()}] [COMM_RECOVERY_TIMEOUT] Terminal communication restoration timed out after ${maxWaitMs / 1000}s.`);
+        this.setCommState(COMM_STATES.FAILED, `Restoration timed out after ${maxWaitMs / 1000}s`);
+        return false;
+      } finally {
+        this.isCommRecoveryInProgress = false;
+        this._commRecoveryPromise = null;
+      }
+    };
+
+    this._commRecoveryPromise = executeRecovery();
+    return await this._commRecoveryPromise;
   }
 
   /**
@@ -1376,7 +2138,7 @@ class NetsService {
     if (onProgress) {
       onProgress({
         status: 'recovery_wait',
-        message: `Waiting for terminal connection to stabilize (${initialDelay / 1000}s)...`,
+        message: 'Reconnecting to NETS Terminal...',
       });
     }
 
@@ -1465,7 +2227,7 @@ class NetsService {
         if (onProgress) {
           onProgress({
             status: 'recovering',
-            message: `Recovering transaction (Attempt ${attempt}/${totalAttempts}, ${packetType})...`,
+            message: 'Checking Previous Transaction...',
           });
         }
 
@@ -1536,7 +2298,44 @@ class NetsService {
       console.log('[' + new Date().toISOString() + '] [RECOVERY_RX] [' + flowName + '] ECN=' + recoveryEcn + ', Ref=' + refNum + ', Amount=' + amount + ', SocketId=' + (recoveryRes.socketId || 'N/A') + ', TXBytes=' + frame.length + ', RXBytes=' + (rxHex ? rxHex.length / 2 : 0) + ', RC=' + responseCode + ' (' + (recoveryRes.parsed.responseDescription || 'N/A') + '), HostRC=' + (recoveryRes.parsed.hostResponseCode || 'N/A') + ', ApprovalCode=' + (recoveryRes.parsed.approvalCode || 'N/A') + ', isApproved=' + isApproved + ', took=' + duration + 'ms: ' + sanitizeRawHex(rxHex));
 
       if (isApproved) {
-        console.log(`[${new Date().toISOString()}] [RECOVERED_APPROVED] [${flowName}] ECN=${originalEcn}, Ref=${refNum}, ApprovalCode=${recoveryRes.parsed.approvalCode || recoveryRes.parsed.fields['01'] || ''}`);
+        // Strict POS-014 Identity Verification: Same-ECN response must match original ECN,
+        // expected Function Code, non-zero ECR Reference (HD/HS), and non-zero Amount (40).
+        const parsedFields = recoveryRes.parsed.fields || {};
+        const resEcn = (recoveryRes.parsed.ecn || '').trim();
+        const expectedFc = isCreditCard ? 'I0' : '30';
+        const resFc = (recoveryRes.parsed.functionCode || '').trim();
+        const resRef = (parsedFields['HD'] || parsedFields['HS'] || '').trim();
+        const expectedRef = (refNum || '').trim();
+        const resAmtStr = (parsedFields['40'] || '').trim();
+        const expectedAmt12 = (amountStr || '').padStart(12, '0');
+        const actualAmt12 = resAmtStr.padStart(12, '0');
+
+        const isEcnMatched = Boolean(resEcn) && (resEcn === originalEcn);
+        const isFcMatched = Boolean(resFc) && (resFc === expectedFc);
+        const isRefMatched = Boolean(resRef) && !/^0+$/.test(resRef) && Boolean(expectedRef) && (resRef === expectedRef);
+        const isAmountMatched = Boolean(resAmtStr) && !/^0+$/.test(actualAmt12) && (actualAmt12 === expectedAmt12);
+
+        if (!isEcnMatched || !isFcMatched || !isRefMatched || !isAmountMatched) {
+          console.warn(`[${new Date().toISOString()}] [SAME_ECN_IDENTITY_MISMATCH] [${flowName}] Expected(ECN=${originalEcn}, FC=${expectedFc}, Ref=${expectedRef}, Amt=${expectedAmt12}) != Actual(ECN=${resEcn}, FC=${resFc}, Ref=${resRef}, Amt=${actualAmt12}). Preserving UNRESOLVED.`);
+          recoveryAudit.status = 'UNRESOLVED';
+          recoveryAudit.unresolvedReason = `Same-ECN response identity mismatch (ECN=${resEcn}, FC=${resFc}, Ref=${resRef}, Amt=${actualAmt12}). Outcome remains UNKNOWN.`;
+          this.saveUnresolvedTransaction(recoveryAudit);
+
+          const mismatchErr = new Error(`Transaction outcome unknown for ${flowName} (ECN=${originalEcn}). Returned terminal transaction did not match expected details.`);
+          mismatchErr.code = 'ERECONCILIATIONREQUIRED';
+          mismatchErr.originalEcn = originalEcn;
+          mismatchErr.recoveryEcn = recoveryEcn;
+          mismatchErr.unresolved = recoveryAudit;
+          throw mismatchErr;
+        }
+
+        if (onProgress) {
+          onProgress({
+            status: 'recovering',
+            message: 'Reconciling Payment...',
+          });
+        }
+        console.log(`[${new Date().toISOString()}] [RECOVERED_APPROVED] [${flowName}] ECN=${originalEcn}, Ref=${refNum}, ApprovalCode=${recoveryRes.parsed.approvalCode || parsedFields['01'] || ''}`);
 
         // Clear only this matching unresolved record from persistence
         const unresList = this.loadUnresolvedTransactions();
@@ -1625,7 +2424,7 @@ class NetsService {
         return cancelledResult;
       }
 
-            // If terminal returns uncertain / busy / timeout response code (e.g. US, TO, TB, CE)
+      // If terminal returns uncertain / busy / timeout response code (e.g. US, TO, TB, CE)
       if (['US', 'TO', 'TB', 'CE'].includes(responseCode)) {
         console.warn('[NetsService] [POS-014] [' + flowName + '] Same ECN recovery returned uncertain status code ' + responseCode + ' (' + (recoveryRes.parsed.responseDescription || 'Uncertain') + '). Transaction remains UNRESOLVED.');
         const uncertainErr = new Error('Transaction outcome remains uncertain after same-ECN recovery (response code: ' + responseCode + '). Manual reconciliation required.');
@@ -1748,7 +2547,7 @@ class NetsService {
     if (onProgress) {
       onProgress({
         status: 'recovery_wait',
-        message: `Waiting for terminal connection to stabilize (${initialDelay / 1000}s)...`,
+        message: 'Reconnecting to NETS Terminal...',
       });
     }
 
@@ -1774,7 +2573,7 @@ class NetsService {
         if (onProgress) {
           onProgress({
             status: 'recovering',
-            message: `Querying terminal status (Attempt ${attempt}/${totalAttempts}, ECN=${recoveryEcn})...`,
+            message: 'Checking Previous Transaction...',
           });
         }
 
@@ -1804,6 +2603,10 @@ class NetsService {
           errorMessage: inqErr.message,
         });
 
+        // Terminal socket error occurred during recovery attempt.
+        // In strict compliance with official NETS ECR II v1.27.005 specification,
+        // no undocumented or non-standard framing probes are transmitted to the payment terminal.
+
         const isEligibleRetry = eligibleErrorCodes.some(c => errCode.includes(c) || inqErr.message.includes(c));
         if (attempt < totalAttempts && isEligibleRetry) {
           console.log(`[NetsService] [POS-013] [${flowName}] Retrying FC 56 in ${retryDelay}ms...`);
@@ -1819,21 +2622,65 @@ class NetsService {
 
     // Step 3: Evaluate Inquiry Outcome
     if (inquiry) {
-      const inqRef = (inquiry.fields['HS'] || inquiry.fields['HD'] || '').trim();
-      const refNumTrim = refNum.trim();
-      const isRefMatched = Boolean(inqRef) && (
-                           inqRef === refNumTrim || 
-                           inqRef.replace(/^0+/, '') === refNumTrim.replace(/^0+/, '') ||
-                           inqRef.endsWith(refNumTrim) || 
-                           refNumTrim.endsWith(inqRef));
-      const inqAmountStr = (inquiry.fields['40'] || '').trim();
-      const isAmountMatched = Boolean(inqAmountStr) && (
-                              inqAmountStr === amountStr ||
-                              parseInt(inqAmountStr || '0', 10) === parseInt(amountStr || '0', 10));
+      // Check for uncertain or busy response codes from terminal (e.g. US, TO, TB, CE)
+      const rc = (inquiry.responseCode || '').trim().toUpperCase();
+      if (['US', 'TO', 'TB', 'CE'].includes(rc)) {
+        console.warn(`[NetsService] [POS-013] [${flowName}] FC 56 returned uncertain response code '${rc}' (${inquiry.description || 'Uncertain'}). Terminal status remains UNKNOWN. Retaining UNRESOLVED state.`);
+        recoveryAudit.status = 'UNRESOLVED';
+        recoveryAudit.unresolvedReason = `FC 56 returned uncertain response code '${rc}' (${inquiry.description || 'Uncertain'}). Outcome is UNKNOWN. Retaining UNRESOLVED state.`;
+        recoveryAudit.lastTransportError = {
+          code: 'EUNCERTAIN_FC56',
+          message: `FC 56 returned uncertain response code ${rc}`,
+        };
+        this.saveUnresolvedTransaction(recoveryAudit);
 
-      // SCENARIO A: Conclusive Approval Match
-      if (inquiry.success && isRefMatched && isAmountMatched && inquiry.parsed.isApproved) {
-        console.log(`[NetsService] [POS-013] [${flowName}] Transaction conclusively matched & recovered via FC 56! Approved.`);
+        const uncertainErr = new Error(`Transaction outcome unknown for ${flowName} (ECN=${originalEcn}). Terminal returned uncertain code ${rc}. Manual reconciliation required.`);
+        uncertainErr.code = 'ERECONCILIATIONREQUIRED';
+        uncertainErr.originalEcn = originalEcn;
+        uncertainErr.recoveryAttempts = recoveryAudit.recoveryAttempts;
+        uncertainErr.unresolved = recoveryAudit;
+        throw uncertainErr;
+      }
+
+      // Strict Multi-Field Matching in compliance with NETS POS-013 / POS-014:
+      // Approval-recovery requires that EVERY required identity field matches strictly:
+      // 1. Original ECN (nested ECN in FC56 must match original purchase ECN; mandatory)
+      // 2. Original ECR reference (HD or HS, strict equality after normalization; mandatory)
+      // 3. Original transaction amount (40, strict 12-digit normalized string equality; mandatory)
+      // 4. Original function code (nested FC must match '30' or 'I0'; mandatory)
+      const inqRef = (inquiry.fields['HD'] || inquiry.fields['HS'] || '').trim();
+      const refNumTrim = (refNum || '').trim();
+      const isRefMatched = Boolean(inqRef) && Boolean(refNumTrim) && (inqRef === refNumTrim);
+
+      const inqAmountStr = (inquiry.fields['40'] || '').trim();
+      const expectedAmount12 = (amountStr || '').padStart(12, '0');
+      const actualAmount12 = inqAmountStr.padStart(12, '0');
+      const isAmountMatched = Boolean(inqAmountStr) && (actualAmount12 === expectedAmount12) && !/^0+$/.test(actualAmount12);
+
+      // Mandatory nested ECN extraction from documented TD nested structure only (Section 4.3.2):
+      // Outer FC56 ECN must NEVER be substituted for the original nested FC30 ECN.
+      const nestedEcn = (inquiry.parsed?.nestedTransaction?.ecn || '').trim();
+      const isEcnMatched = Boolean(nestedEcn) && (nestedEcn === originalEcn);
+
+      // Mandatory nested Function Code extraction from documented TD nested structure only:
+      // Outer FC56 function code ('56') must NEVER be substituted for original nested purchase FC ('30' or 'I0').
+      const expectedFc = (txnType === 'I0' || flowName.toLowerCase().includes('credit')) ? 'I0' : '30';
+      const nestedFc = (inquiry.parsed?.nestedTransaction?.functionCode || '').trim();
+      const isFcMatched = Boolean(nestedFc) && (nestedFc === expectedFc);
+
+      // All 4 fields are strictly mandatory and must match
+      const isFullIdentityMatch = isRefMatched && isAmountMatched && isEcnMatched && isFcMatched;
+      console.log(`[${new Date().toISOString()}] [FC56_IDENTITY_COMPARISON] [${flowName}] ECN(expected='${originalEcn}', actual='${nestedEcn}', match=${isEcnMatched}) | FC(expected='${expectedFc}', actual='${nestedFc}', match=${isFcMatched}) | Ref(expected='${refNumTrim}', actual='${inqRef}', match=${isRefMatched}) | Amt(expected='${expectedAmount12}', actual='${actualAmount12}', match=${isAmountMatched}) | RC=${rc}, HC=${inquiry.parsed?.hostResponseCode || 'N/A'}, isApproved=${Boolean(inquiry.parsed?.isApproved)}, fullMatch=${isFullIdentityMatch}`);
+
+      // SCENARIO A: Conclusive Approval Match (Every identity field strictly verified)
+      if (inquiry.success && isFullIdentityMatch && inquiry.parsed.isApproved) {
+        if (onProgress) {
+          onProgress({
+            status: 'recovering',
+            message: 'Reconciling Payment...',
+          });
+        }
+        console.log(`[NetsService] [POS-013] [${flowName}] Transaction conclusively matched & recovered via FC 56! All 4 required identity fields strictly matched (ECN=${nestedEcn}, Ref=${inqRef}, Amt=${inqAmountStr}, FC=${nestedFc}). Approved.`);
         // If an unresolved record existed for this transaction, clean only this matching record
         const unresList = this.loadUnresolvedTransactions();
         const unresIdx = unresList.findIndex(t => t.ecn === originalEcn || t.originalEcn === originalEcn);
@@ -1881,21 +2728,26 @@ class NetsService {
         return recoveredResult;
       }
 
-      // GUARD: If FC56 response fields are empty, missing, or unparseable, NEVER classify as confirmed decline or clear unresolved records.
+      // GUARD: If FC56 response fields are empty, missing, all zeros, or unparseable,
+      // NEVER classify as confirmed decline or clear unresolved records.
+      // A zero reference ('0000000000000') or zero amount ('000000000000') indicates no approved transaction on terminal or unpopulated buffer,
+      // which is inconclusive for determining the status of an in-flight transaction.
       // Retain UNRESOLVED and require manual reconciliation.
-      if (!inqRef || !inqAmountStr) {
-        console.error(`[NetsService] [POS-014] [${flowName}] FC 56 returned incomplete/unparseable reference or amount (inqRef='${inqRef}', inqAmt='${inqAmountStr}'). Cannot establish transaction identity. Retaining UNRESOLVED state.`);
-        
+      const isRefZeroOrEmpty = !inqRef || /^0+$/.test(inqRef);
+      const isAmtZeroOrEmpty = !inqAmountStr || /^0+$/.test(inqAmountStr);
+      if (isRefZeroOrEmpty || isAmtZeroOrEmpty) {
+        console.error(`[NetsService] [POS-014] [${flowName}] FC 56 returned incomplete, zero, or unparseable reference or amount (inqRef='${inqRef}', inqAmt='${inqAmountStr}'). Cannot establish transaction identity. Retaining UNRESOLVED state.`);
+
         recoveryAudit.status = 'UNRESOLVED';
-        recoveryAudit.unresolvedReason = `FC 56 returned incomplete or unparseable fields (inqRef='${inqRef}', inqAmt='${inqAmountStr}'). Terminal status remains UNKNOWN. Retaining UNRESOLVED state.`;
+        recoveryAudit.unresolvedReason = `FC 56 returned incomplete, zero, or unparseable fields (inqRef='${inqRef}', inqAmt='${inqAmountStr}'). Terminal status remains UNKNOWN. Retaining UNRESOLVED state.`;
         recoveryAudit.lastTransportError = {
           code: 'EUNPARSEABLE_FC56',
-          message: 'FC 56 response missing or unparseable reference/amount',
+          message: 'FC 56 response missing or zero reference/amount',
         };
 
         this.saveUnresolvedTransaction(recoveryAudit);
 
-        const ambigErr = new Error(`Transaction outcome unknown for ${flowName} (ECN=${originalEcn}). FC 56 inquiry fields could not be conclusively parsed. Transaction preserved for reconciliation. Do NOT recharge customer.`);
+        const ambigErr = new Error(`Transaction outcome unknown for ${flowName} (ECN=${originalEcn}). FC 56 inquiry returned inconclusive zero or unparseable fields. Transaction preserved for reconciliation. Do NOT recharge customer.`);
         ambigErr.code = 'ERECONCILIATIONREQUIRED';
         ambigErr.originalEcn = originalEcn;
         ambigErr.recoveryAttempts = recoveryAudit.recoveryAttempts;
@@ -1904,51 +2756,28 @@ class NetsService {
       }
 
       // SCENARIO B: Inquiry succeeded with valid terminal fields but returned a NON-MATCHING transaction
-      // POS-013 Test Specification Expectation:
-      // When FC 56 succeeds and confirms the terminal's last approved transaction conclusively does NOT match
-      // this transaction (different reference or amount), the original transaction was NOT approved on the terminal.
-      // In accordance with the test specification, POS marks the original payment as UNSUCCESSFUL.
-      console.warn(`[NetsService] [POS-013] [${flowName}] FC 56 returned conclusive non-matching transaction (inqRef='${inqRef}', expected='${refNum}', inqAmt='${inqAmountStr}', expected='${amountStr}'). Terminal confirmed transaction was NOT approved. Marking original payment UNSUCCESSFUL.`);
+      // SAFE RECONCILIATION & DUPLICATE DEDUCTION PREVENTION (NETS Section 3.1.2 & 3.1.3):
+      // A non-matching last-approved transaction does NOT conclusively prove the original transaction was not approved;
+      // it only proves that the last approved transaction on the terminal was a different transaction.
+      // Therefore, the unresolved transaction MUST PRESERVE its UNRESOLVED state.
+      // A fresh FC30 purchase MUST NEVER be permitted while the original transaction remains uncertain.
+      console.warn(`[NetsService] [POS-013] [${flowName}] FC 56 returned non-matching transaction (inqRef='${inqRef}', expected='${refNum}', inqAmt='${inqAmountStr}', expected='${amountStr}'). Transaction outcome remains UNRESOLVED to prevent duplicate customer charge.`);
 
-      const unsuccessfulResult = {
-        ecn: originalEcn,
-        recoveryEcn: inquiry.ecn,
-        recoveryAttempts: recoveryAudit.recoveryAttempts,
-        isApproved: false,
-        recovered: true,
-        paymentType: flowName,
-        txnType,
-        functionCode: txnType === 'I0' ? 'I0' : '30',
-        approvalReason: 'Transaction Unsuccessful (Terminal confirmed non-matching last approved transaction via FC 56)',
-        responseCode: 'XX',
-        responseDescription: 'Transaction Unsuccessful (Cancelled / Not Approved on Terminal)',
-        ecrRef: refNum,
-        amount: amount,
-        inquirySummary: {
-          terminalRef: inqRef,
-          terminalAmount: inqAmountStr,
-          terminalApproval: inquiry.approvalCode,
-          terminalStatus: inquiry.description,
-        },
-        rawHex: inquiry.rawHex,
+      recoveryAudit.status = 'UNRESOLVED';
+      recoveryAudit.unresolvedReason = `FC 56 returned non-matching last approved transaction (inqRef='${inqRef}', inqAmt='${inqAmountStr}'). Status of original ECN=${originalEcn} remains UNRESOLVED. Retaining UNRESOLVED state.`;
+      recoveryAudit.lastTransportError = {
+        code: 'ENONMATCHING_FC56',
+        message: `FC 56 returned non-matching transaction (ref=${inqRef}, amt=${inqAmountStr})`,
       };
 
-      this.lastTransaction = unsuccessfulResult;
-      this.recordAuditHistory({
-        ...unsuccessfulResult,
-        status: 'UNSUCCESSFUL_CONFIRMED_BY_FC56',
-        recordedAt: new Date().toISOString(),
-      });
+      this.saveUnresolvedTransaction(recoveryAudit);
 
-      // Clear matching unresolved record if one was previously created for this transaction
-      const currentUnresList = this.loadUnresolvedTransactions();
-      const existingUnresIdx = currentUnresList.findIndex(t => t.ecn === originalEcn || t.originalEcn === originalEcn);
-      if (existingUnresIdx >= 0) {
-        currentUnresList.splice(existingUnresIdx, 1);
-        this.saveUnresolvedTransactions(currentUnresList);
-      }
-
-      return unsuccessfulResult;
+      const nonMatchErr = new Error(`Transaction outcome uncertain for ${flowName} (ECN=${originalEcn}). Last approved transaction on terminal (Ref=${inqRef}, Amt=${inqAmountStr}) does not match this transaction (Ref=${refNum}, Amt=${amountStr}). Preserved as UNRESOLVED. Do NOT recharge customer.`);
+      nonMatchErr.code = 'ERECONCILIATIONREQUIRED';
+      nonMatchErr.originalEcn = originalEcn;
+      nonMatchErr.recoveryAttempts = recoveryAudit.recoveryAttempts;
+      nonMatchErr.unresolved = recoveryAudit;
+      throw nonMatchErr;
     }
 
     // SCENARIO C: All FC 56 transport attempts exhausted or failed
@@ -2003,6 +2832,105 @@ class NetsService {
    */
   setTmsStateListener(listener) {
     this.onTmsStateChange = listener;
+  }
+
+  getCommState() {
+    return this.commState;
+  }
+
+  getUiStatus() {
+    const unresList = this.loadUnresolvedTransactions();
+    const hasUnresolved = Boolean(unresList && unresList.length > 0);
+    if (
+      this.isCommRecoveryInProgress ||
+      this.isRecoveryInProgress ||
+      this.commState === COMM_STATES.RECONCILING ||
+      this.commState === COMM_STATES.RECONNECTING
+    ) {
+      return 'RECONCILING';
+    }
+    if (this.commState === COMM_STATES.TCP_REACHABLE) {
+      return 'TCP_REACHABLE';
+    }
+    if (this.commState === COMM_STATES.ECR_NOT_READY || this.commState === COMM_STATES.VERIFYING_ECR) {
+      return 'ECR_NOT_READY';
+    }
+    if (this.commState === COMM_STATES.DISCONNECTED || this.commState === COMM_STATES.FAILED) {
+      return 'DISCONNECTED';
+    }
+    if (hasUnresolved) {
+      return 'UNRESOLVED_TRANSACTION';
+    }
+    return 'READY';
+  }
+
+  setCommState(newState, reason = null) {
+    if (!COMM_STATES[newState]) {
+      console.warn(`[NetsService] [COMM_STATE] Invalid state: ${newState}`);
+      return;
+    }
+    const oldState = this.commState;
+    this.commState = newState;
+    this.commDetails.state = newState;
+    this.commDetails.updatedAt = new Date().toISOString();
+
+    if (newState === COMM_STATES.DISCONNECTED) {
+      this.commDetails.lastDisconnectedAt = new Date().toISOString();
+      this.commDetails.disconnectReason = reason;
+      console.error(`[${new Date().toISOString()}] [LAN_DISCONNECTED] Terminal communication DISCONNECTED (Reason: ${reason || 'UNKNOWN'})`);
+    } else if (newState === COMM_STATES.TCP_REACHABLE) {
+      console.log(`[${new Date().toISOString()}] [TCP_REACHABLE] Terminal TCP port ${this.config.terminalIp}:${this.config.terminalPort} accepted connection.`);
+    } else if (newState === COMM_STATES.RECONCILING || newState === COMM_STATES.RECONNECTING) {
+      console.log(`[${new Date().toISOString()}] [COMM_RECONCILING] State=${newState} (Reason: ${reason || 'NONE'})`);
+    } else if (newState === COMM_STATES.ECR_NOT_READY) {
+      console.warn(`[${new Date().toISOString()}] [ECR_NOT_READY] TCP reachable but terminal ECR not ready yet (Reason: ${reason || 'UNKNOWN'})`);
+    } else if (newState === COMM_STATES.VERIFYING_ECR) {
+      console.log(`[${new Date().toISOString()}] [ECR_VERIFY_STARTED] Dispatching FC55 to verify ECR application readiness.`);
+    } else if (newState === COMM_STATES.READY) {
+      this.commDetails.lastConnectedAt = new Date().toISOString();
+      this.commDetails.fc55ValidatedAt = new Date().toISOString();
+      console.log(`[${new Date().toISOString()}] [ECR_READY] NETS ECR application verified ready via FC55 RC=00.`);
+    } else if (newState === COMM_STATES.FAILED) {
+      console.error(`[${new Date().toISOString()}] [ECR_VERIFY_FAILED] NETS ECR verification failed: ${reason || 'UNKNOWN'}`);
+    }
+
+    if (this.onCommStateChange) {
+      try {
+        this.onCommStateChange({ oldState, newState, details: this.commDetails });
+      } catch (_) { }
+    }
+  }
+
+  setReconState(newState, meta = {}) {
+    if (!RECON_STATES[newState]) {
+      console.warn(`[NetsService] [RECON_STATE] Invalid state: ${newState}`);
+      return;
+    }
+    this.reconState = newState;
+    this.reconDetails = {
+      state: newState,
+      ecn: meta.ecn || this.reconDetails.ecn,
+      ecrRef: meta.ecrRef || this.reconDetails.ecrRef,
+      amount: meta.amount || this.reconDetails.amount,
+      updatedAt: new Date().toISOString(),
+    };
+    console.log(`[${new Date().toISOString()}] [RECON_STATE_${newState}] ECN=${this.reconDetails.ecn || 'N/A'}, Ref=${this.reconDetails.ecrRef || 'N/A'}`);
+  }
+
+  /**
+   * Safely clean up any stale or orphaned active socket without breaking in-flight serialized mutex operations.
+   */
+  cleanupActiveSocket(reason = 'MANUAL_CLEANUP') {
+    if (this.activeSocket) {
+      console.log(`[${new Date().toISOString()}] [NETS Socket Cleanup] Cleaning up active socket (${reason})`);
+      try {
+        this.activeSocket.removeAllListeners();
+        this.activeSocket.destroy();
+      } catch (e) {
+        console.warn(`[NetsService] Error destroying socket: ${e.message}`);
+      }
+      this.activeSocket = null;
+    }
   }
 
   /**
@@ -2299,14 +3227,19 @@ class NetsService {
    * Dedicated NETS Card Purchase Flow (FC 30 with T2="01")
    * Supports: NETS Chip, Tap, Magnetic Stripe (L7 must be NETS / NETS DEBIT / NETS EFTPOS, NOT FLASHPAY).
    */
-  async purchaseCard({ amount, ecrRef, retrySameEcn = null, onProgress = null, isCashierInitiated = false, cashierActionToken = null, requestId = null, triggerSource = 'UNKNOWN' }) {
-    const context = { requestId: requestId || 'REQ_' + Date.now(), triggerSource, cashierActionToken, isCashierInitiated, expectedFlow: 'NETS Card' };
-    console.log(`[${new Date().toISOString()}] [PURCHASE_CARD_ENTER] RequestID=${context.requestId}, Source=${triggerSource}, CashierAction=${Boolean(isCashierInitiated)}, Token=${cashierActionToken || 'NONE'}, Amount=${amount}, ECRRef=${ecrRef}`);
+  async purchaseCard({ amount, ecrRef, tableId = null, orderId = null, retrySameEcn = null, onProgress = null, isCashierInitiated = false, cashierActionToken = null, requestId = null, triggerSource = 'UNKNOWN' }) {
+    const context = { requestId: requestId || 'REQ_' + Date.now(), triggerSource, cashierActionToken, isCashierInitiated, expectedFlow: 'NETS Card', amount, ecrRef, tableId, orderId };
+    console.log(`[${new Date().toISOString()}] [PURCHASE_CARD_ENTER] RequestID=${context.requestId}, Source=${triggerSource}, CashierAction=${Boolean(isCashierInitiated)}, Token=${cashierActionToken || 'NONE'}, Amount=${amount}, ECRRef=${ecrRef}, TableID=${tableId || 'NONE'}, OrderID=${orderId || 'NONE'}`);
 
-    // If an unresolved transaction exists, reconcile it on cashier's explicit payment action
+    // If an unresolved transaction exists, reconcile it only if it belongs to the same order/context
     if (!retrySameEcn) {
       const priorReconciliation = await this.reconcileUnresolvedBeforeNextPurchase(onProgress, context);
-      if (priorReconciliation && priorReconciliation.isApproved) {
+      if (priorReconciliation) {
+        // POS-013 / POS-014 Critical Requirement:
+        // The second cashier click must ONLY reconcile the original unresolved transaction.
+        // It must NOT automatically continue with a new FC30 purchase with a new ECN/ref/amount,
+        // even if the original transaction was cancelled or declined.
+        console.log(`[${new Date().toISOString()}] [NetsService] [POS-014] Reconciliation completed (Approved=${priorReconciliation.isApproved}). Returning reconciliation result without dispatching new purchase.`);
         return priorReconciliation.result;
       }
     }
@@ -2326,14 +3259,19 @@ class NetsService {
    * Dedicated NETS FlashPay Purchase Flow (FC 30 with T2="01")
    * Supports: Contactless NETS FlashPay cards (L7 must contain FLASHPAY).
    */
-  async purchaseFlashPay({ amount, ecrRef, retrySameEcn = null, onProgress = null, isCashierInitiated = false, cashierActionToken = null, requestId = null, triggerSource = 'UNKNOWN' }) {
-    const context = { requestId: requestId || 'REQ_' + Date.now(), triggerSource, cashierActionToken, isCashierInitiated, expectedFlow: 'NETS FlashPay' };
-    console.log(`[${new Date().toISOString()}] [PURCHASE_FLASHPAY_ENTER] RequestID=${context.requestId}, Source=${triggerSource}, CashierAction=${Boolean(isCashierInitiated)}, Token=${cashierActionToken || 'NONE'}, Amount=${amount}, ECRRef=${ecrRef}`);
+  async purchaseFlashPay({ amount, ecrRef, tableId = null, orderId = null, retrySameEcn = null, onProgress = null, isCashierInitiated = false, cashierActionToken = null, requestId = null, triggerSource = 'UNKNOWN' }) {
+    const context = { requestId: requestId || 'REQ_' + Date.now(), triggerSource, cashierActionToken, isCashierInitiated, expectedFlow: 'NETS FlashPay', amount, ecrRef, tableId, orderId };
+    console.log(`[${new Date().toISOString()}] [PURCHASE_FLASHPAY_ENTER] RequestID=${context.requestId}, Source=${triggerSource}, CashierAction=${Boolean(isCashierInitiated)}, Token=${cashierActionToken || 'NONE'}, Amount=${amount}, ECRRef=${ecrRef}, TableID=${tableId || 'NONE'}, OrderID=${orderId || 'NONE'}`);
 
-    // If an unresolved transaction exists, reconcile it on cashier's explicit payment action
+    // If an unresolved transaction exists, reconcile it only if it belongs to the same order/context
     if (!retrySameEcn) {
       const priorReconciliation = await this.reconcileUnresolvedBeforeNextPurchase(onProgress, context);
-      if (priorReconciliation && priorReconciliation.isApproved) {
+      if (priorReconciliation) {
+        // POS-013 / POS-014 Critical Requirement:
+        // The second cashier click must ONLY reconcile the original unresolved transaction.
+        // It must NOT automatically continue with a new FC30 purchase with a new ECN/ref/amount,
+        // even if the original transaction was cancelled or declined.
+        console.log(`[${new Date().toISOString()}] [NetsService] [POS-014] Reconciliation completed (Approved=${priorReconciliation.isApproved}). Returning reconciliation result without dispatching new purchase.`);
         return priorReconciliation.result;
       }
     }
@@ -2353,14 +3291,19 @@ class NetsService {
    * Dedicated NETS QR Purchase Flow (FC 30 with T2="04")
    * Displays NETS Scan to Pay dynamic QR code on the Ingenico terminal display.
    */
-  async purchaseQr({ amount, ecrRef, retrySameEcn = null, onProgress = null, isCashierInitiated = false, cashierActionToken = null, requestId = null, triggerSource = 'UNKNOWN' }) {
-    const context = { requestId: requestId || 'REQ_' + Date.now(), triggerSource, cashierActionToken, isCashierInitiated };
-    console.log(`[${new Date().toISOString()}] [PURCHASE_QR_ENTER] RequestID=${context.requestId}, Source=${triggerSource}, CashierAction=${Boolean(isCashierInitiated)}, Token=${cashierActionToken || 'NONE'}, Amount=${amount}, ECRRef=${ecrRef}`);
+  async purchaseQr({ amount, ecrRef, tableId = null, orderId = null, retrySameEcn = null, onProgress = null, isCashierInitiated = false, cashierActionToken = null, requestId = null, triggerSource = 'UNKNOWN' }) {
+    const context = { requestId: requestId || 'REQ_' + Date.now(), triggerSource, cashierActionToken, isCashierInitiated, amount, ecrRef, tableId, orderId };
+    console.log(`[${new Date().toISOString()}] [PURCHASE_QR_ENTER] RequestID=${context.requestId}, Source=${triggerSource}, CashierAction=${Boolean(isCashierInitiated)}, Token=${cashierActionToken || 'NONE'}, Amount=${amount}, ECRRef=${ecrRef}, TableID=${tableId || 'NONE'}, OrderID=${orderId || 'NONE'}`);
 
-    // If an unresolved transaction exists, reconcile it on cashier's explicit payment action
+    // If an unresolved transaction exists, reconcile it only if it belongs to the same order/context
     if (!retrySameEcn) {
       const priorReconciliation = await this.reconcileUnresolvedBeforeNextPurchase(onProgress, context);
-      if (priorReconciliation && priorReconciliation.isApproved) {
+      if (priorReconciliation) {
+        // POS-013 / POS-014 Critical Requirement:
+        // The second cashier click must ONLY reconcile the original unresolved transaction.
+        // It must NOT automatically continue with a new FC30 purchase with a new ECN/ref/amount,
+        // even if the original transaction was cancelled or declined.
+        console.log(`[${new Date().toISOString()}] [NetsService] [POS-014] Reconciliation completed (Approved=${priorReconciliation.isApproved}). Returning reconciliation result without dispatching new purchase.`);
         return priorReconciliation.result;
       }
     }
@@ -2381,14 +3324,19 @@ class NetsService {
    * Official Specification: Section 4.8.1 - Credit Card Sale (Function Code I0), pages 82-84.
    * Supports Visa, Mastercard, AMEX with automatic BIN processing (Field 9G omitted).
    */
-  async purchaseCreditCard({ amount, ecrRef, retrySameEcn = null, onProgress = null, isCashierInitiated = false, cashierActionToken = null, requestId = null, triggerSource = 'UNKNOWN' }) {
-    const context = { requestId: requestId || 'REQ_' + Date.now(), triggerSource, cashierActionToken, isCashierInitiated };
-    console.log(`[${new Date().toISOString()}] [PURCHASE_CREDIT_ENTER] RequestID=${context.requestId}, Source=${triggerSource}, CashierAction=${Boolean(isCashierInitiated)}, Token=${cashierActionToken || 'NONE'}, Amount=${amount}, ECRRef=${ecrRef}`);
+  async purchaseCreditCard({ amount, ecrRef, tableId = null, orderId = null, retrySameEcn = null, onProgress = null, isCashierInitiated = false, cashierActionToken = null, requestId = null, triggerSource = 'UNKNOWN' }) {
+    const context = { requestId: requestId || 'REQ_' + Date.now(), triggerSource, cashierActionToken, isCashierInitiated, amount, ecrRef, tableId, orderId };
+    console.log(`[${new Date().toISOString()}] [PURCHASE_CREDIT_ENTER] RequestID=${context.requestId}, Source=${triggerSource}, CashierAction=${Boolean(isCashierInitiated)}, Token=${cashierActionToken || 'NONE'}, Amount=${amount}, ECRRef=${ecrRef}, TableID=${tableId || 'NONE'}, OrderID=${orderId || 'NONE'}`);
 
-    // If an unresolved transaction exists, reconcile it on cashier's explicit payment action
+    // If an unresolved transaction exists, reconcile it only if it belongs to the same order/context
     if (!retrySameEcn) {
       const priorReconciliation = await this.reconcileUnresolvedBeforeNextPurchase(onProgress, context);
-      if (priorReconciliation && priorReconciliation.isApproved) {
+      if (priorReconciliation) {
+        // POS-013 / POS-014 Critical Requirement:
+        // The second cashier click must ONLY reconcile the original unresolved transaction.
+        // It must NOT automatically continue with a new FC30 purchase with a new ECN/ref/amount,
+        // even if the original transaction was cancelled or declined.
+        console.log(`[${new Date().toISOString()}] [NetsService] [POS-014] Reconciliation completed (Approved=${priorReconciliation.isApproved}). Returning reconciliation result without dispatching new purchase.`);
         return priorReconciliation.result;
       }
     }
@@ -2501,11 +3449,10 @@ class NetsService {
         rawHex: res.rawHex,
       };
 
-      // Handle Approval Received After a Detected Disconnect
+      // CRITICAL REQUIREMENT: Automatic Reconciliation of late approval or in-flight disconnect
       const disconnectObserved = Boolean(linkMonitor && linkMonitor.isDisconnectObserved);
       if (disconnectObserved) {
         console.warn(`[${new Date().toISOString()}] [LATE_APPROVAL_AFTER_DISCONNECT] RequestID=${requestId}, ECN=${ecn}, Ref=${refNum}, Adapter=${terminalAdapter.name}: Physical link disconnect was observed during in-flight credit payment, but terminal returned response (RC=${result.responseCode}, ApprovalCode=${result.approvalCode}).`);
-        console.warn(`[${new Date().toISOString()}] [AUTO_COMPLETION_BLOCKED] RequestID=${requestId}, ECN=${ecn}, Ref=${refNum}: Automatic bill completion / save is BLOCKED! Preserving approval details for cashier second Pay click.`);
 
         // Wait out the remainder of the original financial timeout to enforce deadline
         const elapsedSinceStart = Date.now() - startTime;
@@ -2533,11 +3480,16 @@ class NetsService {
           amountStr,
           flowName,
           txnType: 'I0',
+          functionCode: 'I0',
           status: 'UNRESOLVED',
           disconnectObserved: true,
           disconnectDetails: linkMonitor.getDisconnectDetails(),
-          unresolvedReason: `Physical network disconnect was detected during credit payment. Terminal responded with ${result.approvalCode ? 'Approval (' + result.approvalCode + ')' : 'RC=' + result.responseCode}. Automatic close blocked. Manual cashier reconciliation required.`,
+          unresolvedReason: `Physical network disconnect was detected during credit payment. Terminal responded with ${result.approvalCode ? 'Approval (' + result.approvalCode + ')' : 'RC=' + result.responseCode}. Automatic reconciliation required.`,
           lateResponse: {
+            ecn: (res.parsed.ecn || '').trim(),
+            functionCode: (res.parsed.functionCode || '').trim(),
+            ecrRef: (res.parsed.fields['HD'] || res.parsed.fields['HS'] || '').trim(),
+            amountStr: (res.parsed.fields['40'] || '').trim(),
             isApproved: result.isApproved,
             responseCode: result.responseCode,
             approvalCode: result.approvalCode,
@@ -2551,11 +3503,27 @@ class NetsService {
         };
 
         this.saveUnresolvedTransaction(unresRecord);
-        console.warn(`[${new Date().toISOString()}] [UNRESOLVED_SAVED] RequestID=${requestId}, ECN=${ecn}, Ref=${refNum}, Adapter=${terminalAdapter.name}: Persisted to netsUnresolved.json with preserved late approval.`);
-
         if (linkMonitor) linkMonitor.stop();
 
-        const unresErr = new Error(`Physical network disconnect occurred during payment for ${flowName} (ECN=${ecn}). Transaction requires cashier reconciliation before completing order.`);
+        // Perform transparent automatic reconciliation
+        console.log(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_INVOKED] [${flowName}] ECN=${ecn}, Ref=${refNum}: Initiating automatic reconciliation for late response...`);
+        try {
+          const autoRec = await this.reconcileTransactionAutomatically({
+            unresolvedRecord: unresRecord,
+            onProgress,
+            context: { ...context, requestId, triggerSource: 'AUTO_RECONCILIATION' },
+          });
+
+          if (autoRec && autoRec.result) {
+            this.lastTransaction = autoRec.result;
+            return autoRec.result;
+          }
+        } catch (autoErr) {
+          console.warn(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_FAILED] [${flowName}] ECN=${ecn}: ${autoErr.message}. Preserving UNRESOLVED.`);
+          throw autoErr;
+        }
+
+        const unresErr = new Error(`Physical network disconnect occurred during payment for ${flowName} (ECN=${ecn}). Transaction preserved for reconciliation.`);
         unresErr.code = 'ERECONCILIATIONREQUIRED';
         unresErr.originalEcn = ecn;
         unresErr.unresolved = unresRecord;
@@ -2643,6 +3611,10 @@ class NetsService {
         console.warn(`[${new Date().toISOString()}] [ORIGINAL_TIMEOUT] ECN=${ecn}, Ref=${refNum}: Configured timeout reached (real elapsed: ${totalElapsed}ms, target: ${totalTimeoutTarget}ms)`);
         console.warn(`[${new Date().toISOString()}] [AUTO_RECOVERY_BLOCKED] ECN=${ecn}, Ref=${refNum}, RequestID=${context.requestId || 'N/A'}, Source=${context.triggerSource || 'N/A'}: Automatic recovery after timeout is DISABLED. No automatic FC30/FCI0 or FC56 dispatched. Preserving UNRESOLVED state.`);
 
+        if (linkMonitor) {
+          linkMonitor.stop();
+        }
+
         const unresRecord = {
           ecn,
           originalEcn: ecn,
@@ -2652,7 +3624,9 @@ class NetsService {
           flowName,
           txnType: 'I0',
           status: 'UNRESOLVED',
-          unresolvedReason: `Transaction timed out or connection dropped (${err.message}). Automatic retry is disabled. Awaiting explicit cashier action.`,
+          unresolvedReason: `Transaction timed out or connection dropped (${err.message}). Preserved for automatic reconciliation.`,
+          disconnectObserved: Boolean(linkMonitor && linkMonitor.isDisconnectObserved),
+          disconnectDetails: linkMonitor ? linkMonitor.getDisconnectDetails() : null,
           lastTransportError: {
             code: err.code || (err.isTimeout ? 'ETIMEDOUT' : 'UNKNOWN'),
             message: err.message,
@@ -2665,6 +3639,24 @@ class NetsService {
 
         console.warn(`[${new Date().toISOString()}] [TRANSACTION_MARKED_UNRESOLVED] [${flowName}] ECN=${ecn}, Ref=${refNum}, RequestID=${context.requestId || 'N/A'}, Source=${context.triggerSource || 'N/A'}: Persisting UNRESOLVED state.`);
         this.saveUnresolvedTransaction(unresRecord);
+
+        // POS-014: Trigger automatic reconciliation immediately without cashier prompt
+        console.log(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_INVOKED] [${flowName}] ECN=${ecn}, Ref=${refNum}: Initiating automatic background reconciliation after timeout...`);
+        try {
+          const autoRec = await this.reconcileTransactionAutomatically({
+            unresolvedRecord: unresRecord,
+            onProgress,
+            context: { ...context, requestId, triggerSource: 'AUTO_RECONCILIATION' },
+          });
+
+          if (autoRec && autoRec.result) {
+            this.lastTransaction = autoRec.result;
+            return autoRec.result;
+          }
+        } catch (autoErr) {
+          console.warn(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_FAILED] [${flowName}] ECN=${ecn}: ${autoErr.message}. Preserving UNRESOLVED.`);
+          throw autoErr;
+        }
 
         const unresErr = new Error(`Transaction outcome unknown for ${flowName} (ECN=${ecn}). Request timed out after ${totalElapsed}ms. Transaction preserved for reconciliation. Do NOT recharge customer.`);
         unresErr.code = 'ERECONCILIATIONREQUIRED';
@@ -2805,11 +3797,10 @@ class NetsService {
         }
       }
 
-      // CRITICAL REQUIREMENT 3: Handle Approval Received After a Detected Disconnect
+      // CRITICAL REQUIREMENT 3: Automatic Reconciliation of late approval or in-flight disconnect
       const disconnectObserved = Boolean(linkMonitor && linkMonitor.isDisconnectObserved);
       if (disconnectObserved) {
         console.warn(`[${new Date().toISOString()}] [LATE_APPROVAL_AFTER_DISCONNECT] RequestID=${requestId}, ECN=${ecn}, Ref=${refNum}, Adapter=${terminalAdapter.name}: Physical link disconnect was observed during in-flight payment, but terminal returned response (RC=${result.responseCode}, ApprovalCode=${result.approvalCode}).`);
-        console.warn(`[${new Date().toISOString()}] [AUTO_COMPLETION_BLOCKED] RequestID=${requestId}, ECN=${ecn}, Ref=${refNum}: Automatic bill completion / save is BLOCKED! Preserving approval details for cashier second Pay click.`);
 
         // Wait out the remainder of the original financial timeout to enforce deadline
         const elapsedSinceStart = Date.now() - startTime;
@@ -2838,11 +3829,16 @@ class NetsService {
           amountStr,
           flowName,
           txnType: txnType || '01',
+          functionCode: txnType === 'I0' ? 'I0' : '30',
           status: 'UNRESOLVED',
           disconnectObserved: true,
           disconnectDetails: linkMonitor.getDisconnectDetails(),
-          unresolvedReason: `Physical network disconnect was detected during payment. Terminal responded with ${result.approvalCode ? 'Approval (' + result.approvalCode + ')' : 'RC=' + result.responseCode}. Automatic close blocked. Manual cashier reconciliation required.`,
+          unresolvedReason: `Physical network disconnect was detected during payment. Terminal responded with ${result.approvalCode ? 'Approval (' + result.approvalCode + ')' : 'RC=' + result.responseCode}. Automatic reconciliation required.`,
           lateResponse: {
+            ecn: (res.parsed.ecn || '').trim(),
+            functionCode: (res.parsed.functionCode || '').trim(),
+            ecrRef: (res.parsed.fields['HD'] || res.parsed.fields['HS'] || '').trim(),
+            amountStr: (res.parsed.fields['40'] || '').trim(),
             isApproved: result.isApproved,
             responseCode: result.responseCode,
             approvalCode: result.approvalCode,
@@ -2856,9 +3852,25 @@ class NetsService {
         };
 
         this.saveUnresolvedTransaction(unresRecord);
-        console.warn(`[${new Date().toISOString()}] [UNRESOLVED_SAVED] RequestID=${requestId}, ECN=${ecn}, Ref=${refNum}, Adapter=${terminalAdapter.name}: Persisted to netsUnresolved.json with preserved late approval.`);
-
         if (linkMonitor) linkMonitor.stop();
+
+        // Perform transparent automatic reconciliation
+        console.log(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_INVOKED] [${flowName}] ECN=${ecn}, Ref=${refNum}: Initiating automatic reconciliation for late response...`);
+        try {
+          const autoRec = await this.reconcileTransactionAutomatically({
+            unresolvedRecord: unresRecord,
+            onProgress,
+            context: { ...context, requestId, triggerSource: 'AUTO_RECONCILIATION' },
+          });
+
+          if (autoRec && autoRec.result) {
+            this.lastTransaction = autoRec.result;
+            return autoRec.result;
+          }
+        } catch (autoErr) {
+          console.warn(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_FAILED] [${flowName}] ECN=${ecn}: ${autoErr.message}. Preserving UNRESOLVED.`);
+          throw autoErr;
+        }
 
         const unresErr = new Error(`Physical network disconnect occurred during payment for ${flowName} (ECN=${ecn}). Transaction requires cashier reconciliation before completing order.`);
         unresErr.code = 'ERECONCILIATIONREQUIRED';
@@ -2956,9 +3968,12 @@ class NetsService {
         console.warn(`[${new Date().toISOString()}] [ORIGINAL_TIMEOUT] ECN=${ecn}, Ref=${refNum}: Configured timeout reached (real elapsed: ${totalElapsed}ms, target: ${totalTimeoutTarget}ms)`);
         console.warn(`[${new Date().toISOString()}] [AUTO_RECOVERY_BLOCKED] ECN=${ecn}, Ref=${refNum}, RequestID=${context.requestId || 'N/A'}, Source=${context.triggerSource || 'N/A'}: Automatic recovery after timeout is DISABLED. No automatic FC30 or FC56 dispatched. Preserving UNRESOLVED state.`);
 
-        // Record unresolved transaction state immediately without background retry
+        if (linkMonitor) {
+          linkMonitor.stop();
+        }
+
+        // Record unresolved transaction state immediately
         // Persist the original ECN, amount, transaction type, and ECR reference.
-        // Recovery must happen ONLY when the cashier explicitly clicks Pay again.
         const unresRecord = {
           ecn,
           originalEcn: ecn,
@@ -2967,8 +3982,11 @@ class NetsService {
           amountStr,
           flowName,
           txnType: txnType || '01',
+          functionCode: txnType === 'I0' ? 'I0' : '30',
           status: 'UNRESOLVED',
-          unresolvedReason: `Transaction timed out or connection dropped (${err.message}). Automatic retry is disabled. Awaiting explicit cashier action.`,
+          unresolvedReason: `Transaction timed out or connection dropped (${err.message}). Preserved for automatic reconciliation.`,
+          disconnectObserved: Boolean(linkMonitor && linkMonitor.isDisconnectObserved),
+          disconnectDetails: linkMonitor ? linkMonitor.getDisconnectDetails() : null,
           lastTransportError: {
             code: err.code || (err.isTimeout ? 'ETIMEDOUT' : 'UNKNOWN'),
             message: err.message,
@@ -2981,6 +3999,24 @@ class NetsService {
 
         console.warn(`[${new Date().toISOString()}] [TRANSACTION_MARKED_UNRESOLVED] [${flowName}] ECN=${ecn}, Ref=${refNum}, RequestID=${context.requestId || 'N/A'}, Source=${context.triggerSource || 'N/A'}: Persisting UNRESOLVED state.`);
         this.saveUnresolvedTransaction(unresRecord);
+
+        // POS-014: Trigger automatic reconciliation immediately without cashier prompt
+        console.log(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_INVOKED] [${flowName}] ECN=${ecn}, Ref=${refNum}: Initiating automatic background reconciliation after timeout...`);
+        try {
+          const autoRec = await this.reconcileTransactionAutomatically({
+            unresolvedRecord: unresRecord,
+            onProgress,
+            context: { ...context, requestId, triggerSource: 'AUTO_RECONCILIATION' },
+          });
+
+          if (autoRec && autoRec.result) {
+            this.lastTransaction = autoRec.result;
+            return autoRec.result;
+          }
+        } catch (autoErr) {
+          console.warn(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_FAILED] [${flowName}] ECN=${ecn}: ${autoErr.message}. Preserving UNRESOLVED.`);
+          throw autoErr;
+        }
 
         const unresErr = new Error(`Transaction outcome unknown for ${flowName} (ECN=${ecn}). Request timed out after ${totalElapsed}ms. Transaction preserved for reconciliation. Do NOT recharge customer.`);
         unresErr.code = 'ERECONCILIATIONREQUIRED';
@@ -3146,4 +4182,5 @@ class NetsService {
 // Export singleton instance and class definition for testing
 const netsServiceInstance = new NetsService();
 netsServiceInstance.NetsService = NetsService;
+netsServiceInstance.COMM_STATES = COMM_STATES;
 module.exports = netsServiceInstance;

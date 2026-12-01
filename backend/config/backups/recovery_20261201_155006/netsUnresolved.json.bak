@@ -1,0 +1,20 @@
+[
+  {
+    "ecn": "000000018880",
+    "originalEcn": "000000018880",
+    "ecrRef": "REF_TEST_18880",
+    "amount": 15.5,
+    "amountStr": "000000001550",
+    "functionCode": "30",
+    "status": "UNRESOLVED",
+    "lateResponse": {
+      "isApproved": true,
+      "responseCode": "00",
+      "approvalCode": "LATE99",
+      "ecn": "000000018880",
+      "ecrRef": "REF_TEST_18880",
+      "amountStr": "000000001550",
+      "functionCode": "20"
+    }
+  }
+]

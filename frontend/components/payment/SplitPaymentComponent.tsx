@@ -662,23 +662,55 @@ const handleGenerateQR = async (row: SplitPaymentRow) => {
 
       const context = useOrderContextStore.getState().currentOrder;
       const tableId = context?.tableId?.toString();
+      const initialCheckingMsg = "Checking NETS terminal readiness...";
       if (tableId) {
         ongoingSplitSessions[tableId] = {
           status: "processing",
           splitRowId: row.id,
           amount: amt,
           payMode: row.payMode,
-          message: promptMsg,
+          message: initialCheckingMsg,
         };
         useTerminalPaymentStore.getState().setSession(tableId, {
           tableId,
           status: "processing",
-          message: promptMsg,
+          message: initialCheckingMsg,
           method: row.payMode,
           total: amt,
           splitRowId: row.id,
           isSplit: true,
         });
+      }
+
+      // Pre-flight check: verify communication state, recovery state, and unresolved transaction state BEFORE showing card prompt
+      try {
+        const readyRes = await fetch(`${API_URL}/api/nets/readiness`, {
+          headers: { ...(useAuthStore.getState().token ? { 'Authorization': `Bearer ${useAuthStore.getState().token}` } : {}) },
+        });
+        if (readyRes.ok) {
+          const readiness = await readyRes.json();
+          if (readiness.isRecoveryActive || readiness.uiStatus === 'RECONCILING' || readiness.hasUnresolved || (readiness.uiStatus && readiness.uiStatus !== 'READY')) {
+            const blockMsg = readiness.hasUnresolved
+              ? 'Previous NETS transaction requires reconciliation. New payment is temporarily blocked.'
+              : (readiness.blockedReason || `Terminal status: ${readiness.uiStatus}`);
+            if (tableId && ongoingSplitSessions[tableId]) {
+              ongoingSplitSessions[tableId].status = 'failed';
+              ongoingSplitSessions[tableId].onUpdate?.('failed', blockMsg);
+              useTerminalPaymentStore.getState().updateSession(tableId, { status: 'failed', message: blockMsg });
+              delete ongoingSplitSessions[tableId];
+            }
+            setRows(prevRows =>
+              prevRows.map(r => r.id === row.id ? { ...r, status: 'Pending', terminalStatus: 'failed', terminalMsg: blockMsg } : r)
+            );
+            showToast({ type: 'error', message: readiness.hasUnresolved ? 'Unresolved Transaction' : `Terminal ${readiness.uiStatus}`, subtitle: blockMsg });
+            return;
+          }
+        }
+      } catch (_) {}
+
+      if (tableId) {
+        if (ongoingSplitSessions[tableId]) ongoingSplitSessions[tableId].message = promptMsg;
+        useTerminalPaymentStore.getState().updateSession(tableId, { status: "processing", message: promptMsg });
       }
 
       const netsResponse = await fetch(`${API_URL}${endpoint}`, {
@@ -734,7 +766,7 @@ const handleGenerateQR = async (row: SplitPaymentRow) => {
         const errMsg = isCancelled
           ? 'Transaction Cancelled'
           : isUnknown
-            ? 'Transaction Status Unknown'
+            ? 'Transaction Status Unknown - Requires Reconciliation'
             : isTimeout
               ? 'Transaction Timed Out'
               : (netsResult.error || netsResult.responseDescription || 'Payment declined by NETS');
@@ -764,7 +796,7 @@ const handleGenerateQR = async (row: SplitPaymentRow) => {
         const alertTitle = isCancelled
           ? 'Transaction Cancelled'
           : isUnknown
-            ? 'Transaction Status Unknown'
+            ? 'Transaction Status Unknown - Requires Reconciliation'
             : isTimeout
               ? 'Transaction Timed Out'
               : 'NETS Payment Failed';

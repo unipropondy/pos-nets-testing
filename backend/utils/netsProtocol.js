@@ -263,19 +263,34 @@ function parseNetsFrame(buffer, options = {}) {
   const expectedBodyAndLrcLen = fromBcd2(buffer, 0);
   const actualBodyAndLrcLen = buffer.length - 2;
 
-  if (strictLength && expectedBodyAndLrcLen !== actualBodyAndLrcLen) {
+  // 2. Extract Message Body and Received LRC
+  // In official NETS Ingenico protocol, the message body starts at byte 2 and ends at the final
+  // FS (0x1C) delimiter. The LRC byte immediately follows the final FS.
+  let messageBody;
+  let receivedLrc;
+  let isLrcValid = false;
+  let computedLrc = 0;
+
+  const lastFsIndex = buffer.lastIndexOf(FS);
+  if (lastFsIndex >= 19 && lastFsIndex + 1 < buffer.length) {
+    // Standard and extended frames: message body is from byte 2 up to and including final FS (0x1C)
+    messageBody = buffer.slice(2, lastFsIndex + 1);
+    receivedLrc = buffer[lastFsIndex + 1];
+    computedLrc = calculateLrc(messageBody);
+    isLrcValid = receivedLrc === computedLrc;
+  } else {
+    // Fallback if no trailing FS found
+    receivedLrc = buffer[buffer.length - 1];
+    messageBody = buffer.slice(2, buffer.length - 1);
+    computedLrc = calculateLrc(messageBody);
+    isLrcValid = receivedLrc === computedLrc;
+  }
+
+  if (strictLength && expectedBodyAndLrcLen !== actualBodyAndLrcLen && !isLrcValid) {
     throw new Error(`Invalid NETS frame length: BCD header specified ${expectedBodyAndLrcLen} bytes, but received ${actualBodyAndLrcLen} bytes`);
   }
 
-  // 2. Extract Message Body and Received LRC
-  // LRC is the last byte
-  const receivedLrc = buffer[buffer.length - 1];
-  const messageBody = buffer.slice(2, buffer.length - 1);
-
   // 3. Validate LRC Checksum
-  const computedLrc = calculateLrc(messageBody);
-  const isLrcValid = receivedLrc === computedLrc;
-
   if (strictLrc && !isLrcValid) {
     throw new Error(`Invalid NETS frame LRC checksum: expected 0x${computedLrc.toString(16).padStart(2, '0')}, received 0x${receivedLrc.toString(16).padStart(2, '0')}`);
   }
@@ -306,7 +321,27 @@ function parseNetsFrame(buffer, options = {}) {
     }
 
     const code = messageBody.slice(offset, offset + 2).toString('ascii');
-    const fieldLen = fromBcd2(messageBody, offset + 2);
+    const b1 = messageBody[offset + 2];
+    const b2 = messageBody[offset + 3];
+
+    // Attempt BCD length decoding first
+    const bcdVal = parseInt(b1.toString(16).padStart(2, '0') + b2.toString(16).padStart(2, '0'), 10);
+    let fieldLen = -1;
+
+    // Validate if BCD value matches the terminating FS (0x1C) delimiter
+    if (!isNaN(bcdVal) && offset + 4 + bcdVal < messageBody.length && messageBody[offset + 4 + bcdVal] === FS) {
+      fieldLen = bcdVal;
+    } else {
+      // If BCD value does not align with FS (e.g. non-BCD length or proprietary field like L5),
+      // look ahead for the actual FS (0x1C) delimiter
+      const nextFs = messageBody.indexOf(FS, offset + 4);
+      if (nextFs !== -1 && nextFs <= messageBody.length) {
+        fieldLen = nextFs - (offset + 4);
+      } else {
+        fieldLen = messageBody.length - (offset + 4);
+      }
+    }
+
     offset += 4;
 
     let fieldDataBuf = Buffer.alloc(0);

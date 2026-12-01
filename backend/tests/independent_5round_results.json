@@ -1,0 +1,112 @@
+[
+  {
+    "round": 1,
+    "ecn": "000000017759",
+    "ecrRef": "REF_PHYS_1796011617890_1",
+    "amount": 1,
+    "preStatus": {
+      "rc": "00",
+      "durationMs": 1145
+    },
+    "fc56": {
+      "rc": "00",
+      "appCode": "00001B",
+      "rawLen": 886,
+      "durationMs": 796
+    },
+    "postStatus": {
+      "rc": "00",
+      "durationMs": 941
+    },
+    "unresolvedPreserved": true,
+    "passed": true
+  },
+  {
+    "round": 2,
+    "ecn": "000000017762",
+    "ecrRef": "REF_PHYS_1796011621072_2",
+    "amount": 2,
+    "preStatus": {
+      "rc": "00",
+      "durationMs": 867
+    },
+    "fc56": {
+      "rc": "00",
+      "appCode": "00001B",
+      "rawLen": 886,
+      "durationMs": 774
+    },
+    "postStatus": {
+      "rc": "00",
+      "durationMs": 978
+    },
+    "unresolvedPreserved": true,
+    "passed": true
+  },
+  {
+    "round": 3,
+    "ecn": "000000017765",
+    "ecrRef": "REF_PHYS_1796011623698_3",
+    "amount": 3,
+    "preStatus": {
+      "rc": "00",
+      "durationMs": 1695
+    },
+    "fc56": {
+      "rc": "00",
+      "appCode": "00001B",
+      "rawLen": 886,
+      "durationMs": 795
+    },
+    "postStatus": {
+      "rc": "00",
+      "durationMs": 963
+    },
+    "unresolvedPreserved": true,
+    "passed": true
+  },
+  {
+    "round": 4,
+    "ecn": "000000017768",
+    "ecrRef": "REF_PHYS_1796011627219_4",
+    "amount": 4,
+    "preStatus": {
+      "rc": "00",
+      "durationMs": 983
+    },
+    "fc56": {
+      "rc": "00",
+      "appCode": "00001B",
+      "rawLen": 886,
+      "durationMs": 779
+    },
+    "postStatus": {
+      "rc": "00",
+      "durationMs": 1004
+    },
+    "unresolvedPreserved": true,
+    "passed": true
+  },
+  {
+    "round": 5,
+    "ecn": "000000017771",
+    "ecrRef": "REF_PHYS_1796011630052_5",
+    "amount": 5,
+    "preStatus": {
+      "rc": "00",
+      "durationMs": 990
+    },
+    "fc56": {
+      "rc": "00",
+      "appCode": "00001B",
+      "rawLen": 886,
+      "durationMs": 774
+    },
+    "postStatus": {
+      "rc": "00",
+      "durationMs": 1007
+    },
+    "unresolvedPreserved": true,
+    "passed": true
+  }
+]

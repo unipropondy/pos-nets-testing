@@ -1,0 +1,40 @@
+[
+  {
+    "ecn": "000000016764",
+    "recoveryEcn": "000000016764",
+    "isApproved": true,
+    "recovered": true,
+    "recoveryMethod": "SAME_ECN",
+    "paymentType": "NETS Card",
+    "txnType": "01",
+    "functionCode": "30",
+    "approvalReason": "Approved (Conclusively recovered via same ECN retransmission for NETS Card)",
+    "responseCode": "00",
+    "hostResponseCode": "00",
+    "responseDescription": "Approved / Success",
+    "approvalCode": "612584",
+    "stan": "",
+    "rrn": "RRN999888777",
+    "merchantId": "",
+    "terminalId": "",
+    "cardLabel": "",
+    "receiptData": "",
+    "date": "",
+    "time": "",
+    "amount": 1,
+    "ecrRef": "1795440395385",
+    "fields": {
+      "40": "000000000100",
+      "01": "612584",
+      "HC": "00",
+      "HD": "1795440395385",
+      "D3": "RRN999888777"
+    },
+    "rawHex": "008930303030303030313637363433303030301c303100063631323538341c4843000230301c48440013313739353434303339353338351c343000123030303030303030303130301c4433001252524e3939393838383737371c1d",
+    "duration": 30,
+    "status": "RECOVERED_APPROVED",
+    "txHex": "006130303030303030313637363433303031301C5432000230311C343000123030303030303030303130301C48440013313739353434303339353338351C66",
+    "rxHex": "008930303030303030313637363433303030301C303100063631323538341C4843000230301C48440013313739353434303339353338351C343000123030303030303030303130301C4433001252524E3939393838383737371C1D",
+    "recordedAt": "2026-12-01T07:22:05.788Z"
+  }
+]

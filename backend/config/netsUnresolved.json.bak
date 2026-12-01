@@ -1,0 +1,38 @@
+[
+  {
+    "ecn": "000000018000",
+    "originalEcn": "000000018000",
+    "ecrRef": "1796112224777",
+    "amount": 3,
+    "amountStr": "000000000300",
+    "flowName": "NETS Card",
+    "txnType": "01",
+    "initialErrorCode": "ECONNRESET",
+    "initialErrorMessage": "NETS Terminal socket error: read ECONNRESET",
+    "startedAt": "2026-12-01T08:05:16.499Z",
+    "recoveryAttempts": [
+      {
+        "attempt": 1,
+        "recoveryEcn": "000000018000",
+        "timestamp": "2026-12-01T08:05:37.497Z",
+        "success": false,
+        "errorCode": "ECONNRESET",
+        "errorMessage": "NETS Terminal socket error: read ECONNRESET"
+      },
+      {
+        "attempt": 2,
+        "recoveryEcn": "000000018003",
+        "timestamp": "2026-12-01T08:05:58.562Z",
+        "success": false,
+        "errorCode": "ECONNRESET",
+        "errorMessage": "NETS Terminal socket error: read ECONNRESET"
+      }
+    ],
+    "status": "UNRESOLVED",
+    "unresolvedReason": "All FC 56 recovery attempts failed (NETS Terminal socket error: read ECONNRESET). Terminal status could not be verified. Outcome is UNKNOWN.",
+    "lastTransportError": {
+      "code": "ECONNRESET",
+      "message": "NETS Terminal socket error: read ECONNRESET"
+    }
+  }
+]

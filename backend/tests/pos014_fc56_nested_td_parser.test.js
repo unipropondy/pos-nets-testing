@@ -39,8 +39,12 @@ async function runTests() {
     // -------------------------------------------------------------
     console.log('Test 1: Parsing actual 886-byte terminal FC56 captured response...');
     const auditData = JSON.parse(fs.readFileSync(path.join(__dirname, '../config/netsAuditHistory.json'), 'utf8'));
-    const rec0 = auditData.find(r => r.rawHex && r.rawHex.length > 1000);
-    assert(rec0, 'Must have captured audit record with rawHex');
+    const rec0 = auditData.find(r => {
+      if (!r.rawHex || r.rawHex.length < 1000) return false;
+      const p = parseNetsFrame(Buffer.from(r.rawHex, 'hex'));
+      return p.nestedTransaction && p.nestedTransaction.ecn === '000000017634';
+    });
+    assert(rec0, 'Must have captured audit record with rawHex for nested 000000017634');
 
     const rawBuf = Buffer.from(rec0.rawHex, 'hex');
     const parsed = parseNetsFrame(rawBuf);

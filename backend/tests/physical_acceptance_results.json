@@ -1,0 +1,30 @@
+[
+  {
+    "cycle": 1,
+    "disconnectDetectedAt": "2026-12-01T10:12:38.827Z",
+    "reconnectDetectedAt": "2026-12-01T10:12:47.067Z",
+    "recoveryDurationMs": 2418,
+    "recovered": true,
+    "commState": "READY",
+    "postTest": {
+      "ecn": "000000018015",
+      "responseCode": "00",
+      "success": true,
+      "rawHex": "001930303030303030313830313535353030301c21",
+      "skipped": false
+    },
+    "unresolvedCount": 1,
+    "unresolvedTransactions": [
+      {
+        "ecn": "000000018000",
+        "ecrRef": "1796112224777",
+        "amount": 3,
+        "status": "UNRESOLVED",
+        "requestDispatched": false
+      }
+    ],
+    "recentAuditCount": 117,
+    "status": "PASSED",
+    "timestamp": "2026-12-01T10:12:52.627Z"
+  }
+]

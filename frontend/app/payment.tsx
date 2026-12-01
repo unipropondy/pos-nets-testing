@@ -1608,7 +1608,7 @@ export default function PaymentScreen() {
       console.log(`[${new Date().toISOString()}] [CASHIER_PAYMENT_CLICK] Cashier clicked Pay for ${method}, Amount=${total}, Token=${cashierActionToken}`);
 
       setPaymentStatus("processing");
-      setPaymentMessage(promptMsg);
+      setPaymentMessage("Checking NETS terminal status...");
       setProcessing(true);
 
       console.log(`🔄 [MainPayment] Calling NETS endpoint: ${endpoint} for: ${method} (isCredit: ${isNetsCreditCardMode}, isQr: ${isNetsQrMode}, Amount: ${total})`);
@@ -1623,6 +1623,61 @@ export default function PaymentScreen() {
 
       const fetchPromise = (async () => {
         try {
+          // Pre-flight check: verify communication state, recovery state, and unresolved transaction state BEFORE displaying card prompt
+          try {
+            const readyRes = await fetch(`${API_URL}/api/nets/readiness`, {
+              headers: {
+                ...(useAuthStore.getState().token ? { 'Authorization': `Bearer ${useAuthStore.getState().token}` } : {}),
+              },
+            });
+            if (readyRes.ok) {
+              const readiness = await readyRes.json();
+              if (readiness.isRecoveryActive || readiness.uiStatus === 'RECONCILING') {
+                const recMsg = readiness.blockedReason || 'Terminal recovery or reconciliation is in progress. Please wait...';
+                setProcessing(false);
+                setPaymentStatus("failed");
+                setPaymentMessage(recMsg);
+                if (context?.tableId) {
+                  useTerminalPaymentStore.getState().updateSession(context.tableId, { status: "reconciling", message: recMsg });
+                }
+                Alert.alert('RECONCILING', recMsg);
+                delete ongoingPayments[cacheKey];
+                return { success: false, error: recMsg, uiStatus: 'RECONCILING' };
+              }
+              if (readiness.hasUnresolved || readiness.uiStatus === 'UNRESOLVED_TRANSACTION') {
+                const blockMsg = 'Previous NETS transaction requires reconciliation. New payment is temporarily blocked.';
+                setProcessing(false);
+                setPaymentStatus("failed");
+                setPaymentMessage(blockMsg);
+                if (context?.tableId) {
+                  useTerminalPaymentStore.getState().updateSession(context.tableId, { status: "failed", message: blockMsg });
+                }
+                Alert.alert('Unresolved Transaction', blockMsg);
+                delete ongoingPayments[cacheKey];
+                return { success: false, error: blockMsg, uiStatus: 'UNRESOLVED_TRANSACTION' };
+              }
+              if (readiness.uiStatus && readiness.uiStatus !== 'READY') {
+                const commMsg = readiness.blockedReason || `Terminal is ${readiness.uiStatus}. Please verify terminal status.`;
+                setProcessing(false);
+                setPaymentStatus("failed");
+                setPaymentMessage(commMsg);
+                if (context?.tableId) {
+                  useTerminalPaymentStore.getState().updateSession(context.tableId, { status: "failed", message: commMsg });
+                }
+                Alert.alert(`Terminal ${readiness.uiStatus}`, commMsg);
+                delete ongoingPayments[cacheKey];
+                return { success: false, error: commMsg, uiStatus: readiness.uiStatus };
+              }
+            }
+          } catch (_) {
+            // If readiness endpoint fails transiently, proceed safely to backend payment gate (which enforces the same checks)
+          }
+
+          setPaymentMessage(promptMsg);
+          if (context?.tableId) {
+            useTerminalPaymentStore.getState().updateSession(context.tableId, { status: "processing", message: promptMsg });
+          }
+
           const response = await fetch(`${API_URL}${endpoint}`, {
             method: 'POST',
             headers: {
@@ -1669,7 +1724,7 @@ export default function PaymentScreen() {
             message = result.error || "Payment Blocked: An unresolved transaction is pending reconciliation.";
           } else if (isUnknown) {
             status = "failed";
-            message = result.error || "Transaction Status Unknown: Unresolved transaction awaiting reconciliation. Click Pay to resolve.";
+            message = result.error || "Transaction Status Unknown - Requires Reconciliation";
           } else if (isTimeout) {
             status = "failed";
             message = "Transaction Timed Out";
@@ -1705,7 +1760,7 @@ export default function PaymentScreen() {
               : isConflict
                 ? 'Payment Blocked'
                 : isUnknown
-                  ? 'Transaction Status Unknown'
+                  ? 'Transaction Status Unknown - Requires Reconciliation'
                   : isTimeout
                     ? 'Transaction Timed Out'
                     : `${terminalDisplayName} Payment Failed`;
@@ -1722,7 +1777,7 @@ export default function PaymentScreen() {
           const isUnknown = /reconciliation|uncertain/i.test(error.message || '');
           const status = "failed";
           const message = isUnknown
-            ? 'Transaction Status Unknown'
+            ? 'Transaction Status Unknown - Requires Reconciliation'
             : isTimeout
               ? 'Transaction Timed Out'
               : (error.message || 'Payment failed');
@@ -1751,7 +1806,7 @@ export default function PaymentScreen() {
 
       ongoingPayments[cacheKey] = {
         status: "processing",
-        message: promptMsg,
+        message: "Checking NETS terminal status...",
         method: method,
         total: total,
         promise: fetchPromise,
@@ -1761,13 +1816,7 @@ export default function PaymentScreen() {
         useTerminalPaymentStore.getState().setSession(context.tableId, {
           tableId: context.tableId,
           status: "processing",
-          message: isNetsCreditCardMode
-            ? "Please insert, swipe or tap card on NETS terminal..."
-            : isNetsQrMode
-              ? "Presenting QR on NETS terminal..."
-              : isNetsFlashPayMode
-                ? "Please tap NETS FlashPay card on terminal..."
-                : "Please tap/insert card on NETS terminal...",
+          message: "Checking NETS terminal status...",
           method: method,
           total: total,
         });

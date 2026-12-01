@@ -467,7 +467,7 @@ export function useGlobalSocketSync() {
             ? "cancelled"
             : (payload.status === "RECONCILING" || payload.status === "reconciling")
               ? "reconciling"
-              : (payload.status === "TIMEOUT" || payload.status === "timeout" || payload.status === "UNKNOWN" || payload.status === "unknown" || payload.status === "FAILED" || payload.status === "failed")
+              : (payload.status === "UNRESOLVED_TRANSACTION" || payload.status === "BLOCKED_UNRESOLVED" || payload.status === "DISCONNECTED" || payload.status === "TCP_REACHABLE" || payload.status === "ECR_NOT_READY" || payload.status === "TIMEOUT" || payload.status === "timeout" || payload.status === "UNKNOWN" || payload.status === "unknown" || payload.status === "FAILED" || payload.status === "failed")
                 ? "failed"
                 : (payload.status === "WAITING_CARD" || payload.status === "PROCESSING" || payload.status === "processing")
                   ? "processing"

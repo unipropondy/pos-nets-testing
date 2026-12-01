@@ -1,0 +1,16 @@
+﻿<?xml version="1.0" encoding="utf-8" ?>
+<Configuration>
+	<CommPortSettings PortName="COM6" BaudRate="9600" DataBits="8" StopBits="1" Parity="0" />
+	<EZLinkCommPortSettings PortName1="COM2" BaudRate1="9600" DataBits1="8" StopBits1="1" Parity1="0" />
+	<CommunicationControl  
+		ACKTimeOut="2000" 
+		SendReTries="3" 
+		TransactionResultTimeOut="60000" 
+		ReceiveRetries="3" 
+		BufferReadTimeOut="1500" 
+		BufferWriteTimeOut="1500" 
+		isLogEnabled="1" 
+		isReceivedDataRequired="1" 
+		BufferPacketReadTimeOut ="200"
+		/>
+</Configuration>

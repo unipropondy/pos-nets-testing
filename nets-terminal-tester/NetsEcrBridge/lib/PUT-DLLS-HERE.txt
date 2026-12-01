@@ -1,0 +1,11 @@
+Copy these four files here from your kiosk's bin\Debug folder:
+
+    ECR3_API.dll
+    NetsECR.dll
+    Newtonsoft.Json.dll
+    log4net.dll
+
+Also copy the ECR folder (the one holding Config.xml) next to the built
+NetsEcrBridge.exe, exactly as it sits next to SelfKiosk.exe. The SDK reads
+Config.xml relative to the running exe, and without it the first call
+fails with a DirectoryNotFoundException.

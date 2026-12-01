@@ -1,0 +1,17 @@
+﻿<?xml version="1.0" encoding="utf-8" ?>
+<Configuration>
+
+  <IP_PortSettings
+  IP_ipAddress="10.1.90.241"
+  IP_Port="3000"/>
+
+  <!--Times to be specified in seconds-->
+
+  <IP_CommunicationControl
+   IP_ACKTimeOut="8"
+   IP_SendReTries="1"
+   IP_receivingTimeout="180"
+   IP_DelaySendReTries ="1"
+	/>
+
+</Configuration>

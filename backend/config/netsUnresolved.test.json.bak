@@ -1,0 +1,43 @@
+[
+  {
+    "ecn": "000000016729",
+    "originalEcn": "000000016729",
+    "recoveryEcn": "000000016729",
+    "ecrRef": "0179543750001",
+    "amount": 10,
+    "amountStr": "000000001000",
+    "flowName": "NETS Card",
+    "txnType": "01",
+    "recoveryCommandType": "FC 30 (Same ECN)",
+    "initialErrorCode": "ECONNRESET",
+    "initialErrorMessage": "read ECONNRESET - LAN cable disconnected",
+    "startedAt": "2026-12-01T07:22:00.600Z",
+    "recoveryAttempts": [
+      {
+        "attempt": 1,
+        "packetType": "FC 30 (Purchase Same-ECN T2=01)",
+        "recoveryEcn": "000000016729",
+        "timestamp": "2026-12-01T07:22:00.615Z",
+        "success": false,
+        "errorCode": "ECONNRESET",
+        "errorMessage": "read ECONNRESET - LAN cable disconnected"
+      },
+      {
+        "attempt": 2,
+        "packetType": "FC 30 (Purchase Same-ECN T2=01)",
+        "recoveryEcn": "000000016729",
+        "timestamp": "2026-12-01T07:22:02.627Z",
+        "success": false,
+        "errorCode": "ECONNRESET",
+        "errorMessage": "read ECONNRESET - LAN cable disconnected"
+      }
+    ],
+    "status": "UNRESOLVED",
+    "unresolvedReason": "Same ECN recovery failed (read ECONNRESET - LAN cable disconnected). Terminal status could not be verified. Outcome is UNKNOWN.",
+    "lastTransportError": {
+      "code": "ECONNRESET",
+      "message": "read ECONNRESET - LAN cable disconnected"
+    },
+    "duration": 2027
+  }
+]

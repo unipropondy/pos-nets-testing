@@ -1961,13 +1961,53 @@ export default function QuickServePOSScreen() {
 
       setTerminalModalVisible(true);
       setTerminalStatus("processing");
-      setTerminalTitle("Waiting for NETS Terminal");
-      setTerminalMessage(promptMsg);
+      setTerminalTitle("Checking NETS Terminal");
+      setTerminalMessage("Verifying terminal status before payment...");
 
       console.log(`🔄 [QuickServe] Calling NETS endpoint: ${endpoint} for: ${selectedPaymentMethod} (isCredit: ${isNetsCreditCardMode}, isQr: ${isNetsQrMode}, Amount: ${finalTotal})`);
 
       try {
         const token = useAuthStore.getState().token;
+        // Pre-flight check: verify communication state, recovery state, and unresolved transaction state BEFORE showing card prompt
+        try {
+          const readyRes = await fetch(`${API_URL}/api/nets/readiness`, {
+            headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          });
+          if (readyRes.ok) {
+            const readiness = await readyRes.json();
+            if (readiness.isRecoveryActive || readiness.uiStatus === "RECONCILING") {
+              const recMsg = readiness.blockedReason || "Terminal recovery or reconciliation is in progress. Please wait...";
+              setTerminalStatus("failed");
+              setTerminalTitle("RECONCILING");
+              setTerminalMessage(recMsg);
+              toast.showToast({ message: "RECONCILING", subtitle: recMsg, type: "warning" });
+              setTimeout(() => setTerminalModalVisible(false), 2500);
+              return;
+            }
+            if (readiness.hasUnresolved || readiness.uiStatus === "UNRESOLVED_TRANSACTION") {
+              const blockMsg = "Previous NETS transaction requires reconciliation. New payment is temporarily blocked.";
+              setTerminalStatus("failed");
+              setTerminalTitle("Unresolved Transaction");
+              setTerminalMessage(blockMsg);
+              toast.showToast({ message: "Payment Blocked", subtitle: blockMsg, type: "error" });
+              setTimeout(() => setTerminalModalVisible(false), 2800);
+              return;
+            }
+            if (readiness.uiStatus && readiness.uiStatus !== "READY") {
+              const commMsg = readiness.blockedReason || `Terminal is ${readiness.uiStatus}.`;
+              setTerminalStatus("failed");
+              setTerminalTitle(`Terminal ${readiness.uiStatus}`);
+              setTerminalMessage(commMsg);
+              toast.showToast({ message: `Terminal ${readiness.uiStatus}`, subtitle: commMsg, type: "error" });
+              setTimeout(() => setTerminalModalVisible(false), 2500);
+              return;
+            }
+          }
+        } catch (_) {}
+
+        setTerminalTitle("Waiting for NETS Terminal");
+        setTerminalMessage(promptMsg);
+
         const response = await fetch(`${API_URL}${endpoint}`, {
           method: "POST",
           headers: {
@@ -2015,9 +2055,9 @@ export default function QuickServePOSScreen() {
           return;
         } else if (isUnknown) {
           setTerminalStatus("failed");
-          setTerminalTitle("Transaction Status Unknown");
-          setTerminalMessage("Transaction Status Unknown");
-          toast.showToast({ message: "Transaction Status Unknown", subtitle: "Please check terminal or run FC56 last transaction inquiry", type: "error" });
+          setTerminalTitle("Transaction Status Unknown - Requires Reconciliation");
+          setTerminalMessage("Transaction Status Unknown - Requires Reconciliation");
+          toast.showToast({ message: "Transaction Status Unknown - Requires Reconciliation", subtitle: "Please check terminal or run FC56 last transaction inquiry", type: "error" });
           setTimeout(() => setTerminalModalVisible(false), 2500);
           return;
         } else if (isTimeout) {
@@ -2043,9 +2083,9 @@ export default function QuickServePOSScreen() {
 
         setTerminalStatus("failed");
         if (isUnknown) {
-          setTerminalTitle("Transaction Status Unknown");
-          setTerminalMessage("Transaction Status Unknown");
-          toast.showToast({ message: "Transaction Status Unknown", type: "error" });
+          setTerminalTitle("Transaction Status Unknown - Requires Reconciliation");
+          setTerminalMessage("Transaction Status Unknown - Requires Reconciliation");
+          toast.showToast({ message: "Transaction Status Unknown - Requires Reconciliation", type: "error" });
         } else if (isTimeout) {
           setTerminalTitle("Transaction Timed Out");
           setTerminalMessage("Transaction Timed Out");

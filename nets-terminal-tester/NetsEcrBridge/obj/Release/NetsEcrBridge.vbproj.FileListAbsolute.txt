@@ -1,0 +1,14 @@
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\bin\Release\NetsEcrBridge.exe.config
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\bin\Release\NetsEcrBridge.exe
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\bin\Release\NetsEcrBridge.pdb
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\bin\Release\ECR3_API.dll
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\bin\Release\log4net.dll
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\bin\Release\NetsECR.dll
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\bin\Release\Newtonsoft.Json.dll
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\obj\Release\NetsEcrBridge.vbproj.AssemblyReference.cache
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\obj\Release\NetsEcrBridge.vbproj.SuggestedBindingRedirects.cache
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\obj\Release\NetsEcrBridge.exe.config
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\obj\Release\NetsEcrBridge.vbproj.CoreCompileInputs.cache
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\obj\Release\NetsEcrB.F582F742.Up2Date
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\obj\Release\NetsEcrBridge.exe
+C:\SMARTPRO\SOURCE\UNIPRO\nets-terminal-tester\NetsEcrBridge\obj\Release\NetsEcrBridge.pdb
