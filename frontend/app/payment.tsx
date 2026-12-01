@@ -1570,9 +1570,9 @@ export default function PaymentScreen() {
     const isYeahPay        = isYeahPayPayNow || isYeahPayCardMode;
 
     // Exact matching for NETS terminal modes: "NETS CARD", "NETS FLASHPAY", "NETS QR", and "NETS CREDIT CARD"
-    const isNetsQrMode         = _methodNorm === "NETS QR" || _methodNorm === "NETSQR";
-    const isNetsCardMode       = _methodNorm === "NETS CARD" || _methodNorm === "NETSCARD";
-    const isNetsFlashPayMode   = _methodNorm === "NETS FLASHPAY" || _methodNorm === "NETSFLASHPAY" || _methodNorm === "FLASHPAY";
+    const isNetsQrMode         = _methodNorm === "NETS QR" || _methodNorm === "NETSQR" || _methodNorm === "NETS_QR";
+    const isNetsCardMode       = _methodNorm === "NETS CARD" || _methodNorm === "NETSCARD" || _methodNorm === "NETS_CARDS" || _methodNorm === "NETS CARDS";
+    const isNetsFlashPayMode   = _methodNorm === "NETS FLASHPAY" || _methodNorm === "NETSFLASHPAY" || _methodNorm === "FLASHPAY" || _methodNorm === "NETS_FLASHPAY";
     const isNetsCreditCardMode = _methodNorm === "NETS CREDIT CARD" || _methodNorm === "NETSCREDITCARD" || _methodNorm === "NETSCREDIT";
     const isNets               = isNetsQrMode || isNetsCardMode || isNetsFlashPayMode || isNetsCreditCardMode;
 
@@ -1690,6 +1690,7 @@ export default function PaymentScreen() {
             body: JSON.stringify({
               amount: total,
               ecrRef: `POS_${Date.now()}`,
+              paymentMode: method,
               isQr: isNetsQrMode,
               isCreditCard: isNetsCreditCardMode,
               tableId: context?.tableId || '',

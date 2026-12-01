@@ -1921,10 +1921,10 @@ export default function QuickServePOSScreen() {
     }
 
     // 2. Terminal Payment Flow for NETS (NETS CARD, NETS FLASHPAY, NETS QR & NETS CREDIT CARD)
-    const isNetsQrMode = normMethod === "NETS QR" || normMethod === "NETSQR";
+    const isNetsQrMode = normMethod === "NETS QR" || normMethod === "NETSQR" || normMethod === "NETS_QR";
     const isNetsCreditCardMode = normMethod === "NETS CREDIT CARD" || normMethod === "NETSCREDITCARD" || normMethod === "NETSCREDIT";
-    const isNetsFlashPayMode = normMethod === "NETS FLASHPAY" || normMethod === "NETSFLASHPAY" || normMethod === "FLASHPAY";
-    const isNetsCardMode = !isNetsFlashPayMode && (normMethod === "NETS CARD" || normMethod === "NETSCARD" || normMethod === "NETS");
+    const isNetsFlashPayMode = normMethod === "NETS FLASHPAY" || normMethod === "NETSFLASHPAY" || normMethod === "FLASHPAY" || normMethod === "NETS_FLASHPAY";
+    const isNetsCardMode = !isNetsFlashPayMode && (normMethod === "NETS CARD" || normMethod === "NETSCARD" || normMethod === "NETS" || normMethod === "NETS_CARDS" || normMethod === "NETS CARDS");
     const isNets = isNetsQrMode || isNetsCardMode || isNetsFlashPayMode || isNetsCreditCardMode;
 
     if (isNets) {
@@ -2020,6 +2020,7 @@ export default function QuickServePOSScreen() {
           body: JSON.stringify({
             amount: finalTotal,
             ecrRef: `QS_${Date.now()}`,
+            paymentMode: selectedPaymentMethod,
             isQr: isNetsQrMode,
             isCreditCard: isNetsCreditCardMode,
             tableId: activeTableId,

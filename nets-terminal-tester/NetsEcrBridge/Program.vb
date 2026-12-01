@@ -158,13 +158,19 @@ Module Program
                         Exit Sub
                     End If
 
+                    Console.WriteLine("[HTTP_REQUEST_RECEIVED] {0} {1} {2}", Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), verb, path)
+
                     Dim body As String = ReadBody(ns, lines)
                     Dim reply As Object = Route(verb, path, body)
 
                     If reply Is Nothing Then
-                        Send(ns, 404, JsonConvert.SerializeObject(New With {.error = "no such endpoint: " & path}), "application/json")
+                        Dim errJson As String = JsonConvert.SerializeObject(New With {.error = "no such endpoint: " & path})
+                        Console.WriteLine("[HTTP_RESPONSE_SENT] {0} Status=404 {1} {2} Body={3}", Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), verb, path, errJson)
+                        Send(ns, 404, errJson, "application/json")
                     Else
-                        Send(ns, 200, JsonConvert.SerializeObject(reply), "application/json")
+                        Dim okJson As String = JsonConvert.SerializeObject(reply)
+                        Console.WriteLine("[HTTP_RESPONSE_SENT] {0} Status=200 {1} {2} Body={3}", Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), verb, path, okJson)
+                        Send(ns, 200, okJson, "application/json")
                     End If
                 End Using
             End Using

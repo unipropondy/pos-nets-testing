@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const netsService = require('../services/nets.service');
+const netsPaymentRouter = require('../services/netsPaymentRouter.service');
 const { sanitizeFieldsForLogging, sanitizeRawHex } = require('../utils/netsProtocol');
 
 // Module-level in-memory log buffer for NETS terminal debugging & admin monitoring
@@ -114,7 +115,11 @@ router.get('/logs', (req, res) => {
  * Non-blocking pre-flight terminal readiness & safety barrier check for cashier UI.
  * Never dispatches terminal commands or interferes with active recovery.
  */
-router.get('/readiness', (req, res) => {
+router.get('/readiness', async (req, res) => {
+  if (netsPaymentRouter.getTerminalType() === 'ECR3') {
+    const ecr3Readiness = await netsPaymentRouter.getReadiness();
+    return res.json(ecr3Readiness);
+  }
   const commState = netsService.getCommState ? netsService.getCommState() : netsService.commState;
   const uiStatus = netsService.getUiStatus ? netsService.getUiStatus() : (commState === 'READY' ? 'READY' : 'DISCONNECTED');
   const isRecoveryActive = Boolean(netsService.isCommRecoveryInProgress || netsService.isRecoveryInProgress);
@@ -202,7 +207,10 @@ router.post('/status', async (req, res) => {
   }
 
   // If terminal communication state is not READY, return structured state without sending new FC55
-  if (commState !== 'READY') {
+  const rawPaymentMode = req.body?.paymentMode || (isCreditCard ? 'NETS CREDIT CARD' : isQr ? 'NETS QR' : isFlashPay ? 'NETS FLASHPAY' : 'NETS CARD');
+  const isEcr3Request = netsPaymentRouter.isEcr3Mode(rawPaymentMode);
+
+  if (!isEcr3Request && commState !== 'READY') {
     return res.status(200).json({
       success: false,
       isRecoveryActive: false,
@@ -253,6 +261,15 @@ router.post('/status', async (req, res) => {
       unresolvedCount: activeUnresolved.length,
       currentUnresolved: hasUnresolved ? activeUnresolved[0] : null,
     });
+  }
+});
+
+router.post('/reset', async (req, res) => {
+  try {
+    const result = await netsPaymentRouter.resetSequence();
+    return res.json(result);
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 
@@ -508,7 +525,10 @@ async function handlePaymentExecution(req, res, { isQr, isFlashPay = false, isCr
     }
   }
 
-  if (commState !== 'READY') {
+  const rawPaymentMode = req.body?.paymentMode || (isCreditCard ? 'NETS CREDIT CARD' : isQr ? 'NETS QR' : isFlashPay ? 'NETS FLASHPAY' : 'NETS CARD');
+  const isEcr3Request = netsPaymentRouter.isEcr3Mode(rawPaymentMode);
+
+  if (!isEcr3Request && commState !== 'READY') {
     ACTIVE_PAYMENT_MUTEX.delete(mutexKey);
     const uiStatus = netsService.getUiStatus ? netsService.getUiStatus() : 'DISCONNECTED';
     const commMsg = `Terminal communication is ${uiStatus} (${commState}). Verification with FC55 RC=00 required before payment.`;
@@ -584,16 +604,7 @@ async function handlePaymentExecution(req, res, { isQr, isFlashPay = false, isCr
       triggerSource,
     };
 
-    let result;
-    if (isCreditCard) {
-      result = await netsService.purchaseCreditCard(purchaseOpts);
-    } else if (isQr) {
-      result = await netsService.purchaseQr(purchaseOpts);
-    } else if (isFlashPay) {
-      result = await netsService.purchaseFlashPay(purchaseOpts);
-    } else {
-      result = await netsService.purchaseCard(purchaseOpts);
-    }
+    const result = await netsPaymentRouter.executePayment({ mode: rawPaymentMode, purchaseOpts });
 
     logComm('RX', `${title} Result`, result);
 

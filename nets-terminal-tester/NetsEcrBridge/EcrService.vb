@@ -212,6 +212,10 @@ Public Class EcrService
                 }
 
                 r.sentJson = data.ToJSON()
+                Console.WriteLine("[ECR3_PAYMENT_REQUEST] {0} Amount={1}, Mode={2}, MessageCode={3}, TxType={4}, Reference={5}",
+                                  Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), dAmount, sPayMode, nCode, sType, sRef)
+                Console.WriteLine("[ECR3_SDK_CALL_STARTED] {0} Reference={1}, Seq={2}",
+                                  Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), sRef, data.man_6_MessageSequence)
 
                 Dim reply As String = String.Empty
                 Dim api As New ECR3_API_Main(False)
@@ -232,6 +236,8 @@ Public Class EcrService
                     End If
                 End If
                 r.ok = (r.outcome = "APPROVED")
+                Console.WriteLine("[ECR3_SDK_RESPONSE] {0} Reference={1}, Outcome={2}, ResponseCode={3}, ApprovalCode={4}, ElapsedMs={5}, Message={6}",
+                                  Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), r.merchantRef, r.outcome, r.hostCode, r.approvalCode, sw.ElapsedMilliseconds, r.message)
 
             Catch ex As Exception
                 Fail(r, ex)
@@ -480,6 +486,8 @@ Public Class EcrService
             n += 1
         End While
         r.message = sb.ToString()
+        Console.WriteLine("[ECR3_SDK_ERROR] {0} Reference={1}, Error={2}",
+                          Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), r.merchantRef, r.message)
     End Sub
 
     Private Shared Sub Log(ByVal r As EcrResult)

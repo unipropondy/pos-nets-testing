@@ -12,5 +12,13 @@
   "recoveryInitialDelayMs": 2000,
   "recoveryRetryDelayMs": 2000,
   "recoveryMaxRetries": 1,
-  "recoveryTimeoutMs": 35000
+  "recoveryTimeoutMs": 35000,
+  "terminalType": "ECR2_PRIME",
+  "ecr3Bridge": {
+    "url": "http://127.0.0.1:8787",
+    "exePath": "C:\\pos-nets-testing\\nets-terminal-tester\\NetsEcrBridge\\bin\\Release\\NetsEcrBridge.exe",
+    "port": 8787,
+    "autoStart": true,
+    "timeoutMs": 120000
+  }
 }

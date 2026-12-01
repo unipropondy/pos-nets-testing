@@ -722,6 +722,7 @@ const handleGenerateQR = async (row: SplitPaymentRow) => {
         body: JSON.stringify({
           amount: amt,
           ecrRef: `SPLIT_${Date.now()}`,
+          paymentMode: row.payMode,
           isQr: isQr,
           isCreditCard: isCredit,
           tableId: tableId || '',
