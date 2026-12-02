@@ -70,6 +70,11 @@ class NetsService {
     };
     this.isCommRecoveryInProgress = false;
     this._commRecoveryPromise = null;
+    this._autoLinkRecoveryPromise = null;
+    this._persistentLinkTimer = null;
+    if (process.env.NODE_ENV !== 'test') {
+      this.startPersistentLinkMonitor();
+    }
     this.lastFc55ErrorCode = null;
     this.onCommStateChange = null;
 
@@ -310,6 +315,7 @@ class NetsService {
         // Link up detected (reconnection)
         lastKnownUp = true;
         console.warn(`[${new Date().toISOString()}] [NETWORK_LINK_UP] Payment RequestID=${requestId}, ECN=${ecn}, Ref=${ecrRef}, Adapter=${targetAdapter}: Physical link-up / reconnect detected.`);
+        setImmediate(() => this.handleNetworkLinkRestored('PAYMENT_LINK_MONITOR').catch(() => {}));
       }
     }, 250); // High-frequency 250ms polling
 
@@ -1573,21 +1579,45 @@ class NetsService {
           }
         }
       } else if (this.config.lastApprovedQueryOnTimeout) {
-        recoveryResult = await this._recoverWithLastApproved({
-          originalEcn,
-          refNum,
-          amount,
-          amountStr,
-          flowName,
-          txnType,
-          initialError: pending.lastTransportError || new Error('Original purchase timed out'),
-          onProgress,
-          context: {
-            ...context,
-            requestId,
-            triggerSource,
-          },
-        });
+        try {
+          recoveryResult = await this._recoverWithLastApproved({
+            originalEcn,
+            refNum,
+            amount,
+            amountStr,
+            flowName,
+            txnType,
+            initialError: pending.lastTransportError || new Error('Original purchase timed out'),
+            onProgress,
+            context: {
+              ...context,
+              requestId,
+              triggerSource,
+            },
+          });
+        } catch (fc56Err) {
+          const isNonMatch = fc56Err && (fc56Err.code === 'ERECONCILIATIONREQUIRED') && /non-matching/i.test(fc56Err.message || '');
+          if (isNonMatch && this.config.sameEcnFallbackOnNonMatchingFc56 === true && pending.requestDispatched) {
+            console.warn(`[${new Date().toISOString()}] [NetsService] [POS-013] FC56 returned non-matching transaction; sameEcnFallbackOnNonMatchingFc56=true -> trying Same-ECN fallback...`);
+            recoveryResult = await this._recoverWithSameEcn({
+              originalEcn,
+              refNum,
+              amount,
+              amountStr,
+              flowName,
+              txnType,
+              initialError: fc56Err,
+              onProgress,
+              context: {
+                ...context,
+                requestId,
+                triggerSource,
+              },
+            });
+          } else {
+            throw fc56Err;
+          }
+        }
       }
     } catch (recErr) {
       console.warn(`[${new Date().toISOString()}] [AUTO_RECONCILIATION_INCONCLUSIVE] ECN=${originalEcn}: Reconciliation ended with: ${recErr.message}. Preserving UNRESOLVED.`);
@@ -2018,11 +2048,101 @@ class NetsService {
       } finally {
         this.isCommRecoveryInProgress = false;
         this._commRecoveryPromise = null;
+    this._autoLinkRecoveryPromise = null;
+    this._persistentLinkTimer = null;
+    if (process.env.NODE_ENV !== 'test') {
+      this.startPersistentLinkMonitor();
+    }
       }
     };
 
     this._commRecoveryPromise = executeRecovery();
     return await this._commRecoveryPromise;
+  }
+
+  /**
+   * Single-flight automatic recovery triggered on LAN link restoration.
+   * Prioritizes unresolved reconciliation before FC55 readiness, and never runs
+   * FC55 concurrently with FC56 or an active payment.
+   */
+  async handleNetworkLinkRestored(source = 'NETWORK_LINK_UP') {
+    if (this._autoLinkRecoveryPromise) {
+      console.log(`[${new Date().toISOString()}] [AUTO_RECOVERY_SKIPPED] Source=${source}: Auto-recovery already in progress.`);
+      return await this._autoLinkRecoveryPromise;
+    }
+    if (this.isProcessing || this.isRecoveryInProgress || this.isCommRecoveryInProgress) {
+      console.log(`[${new Date().toISOString()}] [AUTO_RECOVERY_SKIPPED] Source=${source}: Active operation in progress (processing=${this.isProcessing}, rec=${this.isRecoveryInProgress}, commRec=${this.isCommRecoveryInProgress}).`);
+      return false;
+    }
+
+    this._autoLinkRecoveryPromise = (async () => {
+      try {
+        const unres = this.loadUnresolvedTransactions();
+        if (unres && unres.length > 0) {
+          const pending = unres[0];
+          const pendingEcn = pending.originalEcn || pending.ecn;
+          console.log(`[${new Date().toISOString()}] [AUTO_RECOVERY_STARTED] Source=${source}, Mode=RECONCILE_THEN_FC55, PendingECN=${pendingEcn}`);
+          try {
+            await this.reconcileTransactionAutomatically({
+              unresolvedRecord: pending,
+              context: { triggerSource: 'AUTO_LINK_RECOVERY' },
+            });
+          } catch (recErr) {
+            console.warn(`[${new Date().toISOString()}] [AUTO_RECOVERY_FAILED] Source=${source}, Mode=RECONCILE_THEN_FC55, PendingECN=${pendingEcn}: ${recErr.message}`);
+            return false;
+          }
+        } else {
+          console.log(`[${new Date().toISOString()}] [AUTO_RECOVERY_STARTED] Source=${source}, Mode=FC55_READINESS`);
+        }
+
+        const ready = await this.restoreTerminalCommunication(60000);
+        if (ready) {
+          console.log(`[${new Date().toISOString()}] [AUTO_FC55_READY] Source=${source}: Terminal communication verified READY via FC55 RC=00.`);
+          return true;
+        }
+        console.warn(`[${new Date().toISOString()}] [AUTO_RECOVERY_FAILED] Source=${source}: restoreTerminalCommunication(60000) did not reach READY.`);
+        return false;
+      } catch (err) {
+        console.error(`[${new Date().toISOString()}] [AUTO_RECOVERY_FAILED] Source=${source}: ${err.message}`);
+        return false;
+      } finally {
+        this._autoLinkRecoveryPromise = null;
+      }
+    })();
+
+    return await this._autoLinkRecoveryPromise;
+  }
+
+  /**
+   * Persistent background Ethernet link monitor so LAN reconnects are detected
+   * even after the per-payment link monitor has stopped.
+   */
+  startPersistentLinkMonitor() {
+    if (this._persistentLinkTimer) return;
+    let lastEthUp = this._isAdapterUp ? this._isAdapterUp('Ethernet') : true;
+    this._persistentLinkTimer = setInterval(() => {
+      try {
+        const isUp = this._isAdapterUp ? this._isAdapterUp('Ethernet') : true;
+        if (lastEthUp && !isUp) {
+          lastEthUp = false;
+          this.setCommState(COMM_STATES.DISCONNECTED, 'Persistent monitor detected Ethernet link down');
+        } else if (!lastEthUp && isUp) {
+          lastEthUp = true;
+          console.warn(`[${new Date().toISOString()}] [NETWORK_LINK_UP] [PERSISTENT_MONITOR] Ethernet link-up detected.`);
+          if (this.commState !== COMM_STATES.READY) {
+            this.handleNetworkLinkRestored('PERSISTENT_LINK_MONITOR').catch(() => {});
+          }
+        }
+      } catch (_) {}
+    }, 3000);
+    if (this._persistentLinkTimer.unref) this._persistentLinkTimer.unref();
+  }
+
+  stopPersistentLinkMonitor() {
+    if (this._persistentLinkTimer) {
+      clearInterval(this._persistentLinkTimer);
+      this._persistentLinkTimer = null;
+    }
   }
 
   /**
@@ -2567,7 +2687,7 @@ class NetsService {
     for (let attempt = 1; attempt <= totalAttempts; attempt++) {
       let recoveryEcn = null;
       try {
-        recoveryEcn = (attempt === 1 && originalEcn) ? originalEcn : await this.getNextEcnAsync();
+        recoveryEcn = originalEcn || await this.getNextEcnAsync();
         console.log(`[NetsService] [POS-013] [${flowName}] FC 56 recovery attempt ${attempt}/${totalAttempts} with ECN=${recoveryEcn} (Original=${originalEcn})`);
 
         if (onProgress) {

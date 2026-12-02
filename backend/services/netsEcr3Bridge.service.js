@@ -13,37 +13,7 @@ class NetsEcr3BridgeService {
     this.ownsProcess = false;
     this._mutexQueue = Promise.resolve();
     this.isProcessing = false;
-    this._unresolvedFilePath = path.resolve(__dirname, '../config/netsEcr3Unresolved.json');
-    this.lastUnresolved = this._loadUnresolved();
     this.lastCompletedResults = new Map();
-  }
-
-  _loadUnresolved() {
-    try {
-      if (!fs.existsSync(this._unresolvedFilePath)) return null;
-      const raw = fs.readFileSync(this._unresolvedFilePath, 'utf8').trim();
-      if (!raw) return null;
-      const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === 'object' ? parsed : null;
-    } catch (err) {
-      console.error(`[NetsEcr3Bridge] Failed to load unresolved state: ${err.message}`);
-      return null;
-    }
-  }
-
-  _saveUnresolved(record) {
-    this.lastUnresolved = record;
-    try {
-      const tmp = `${this._unresolvedFilePath}.tmp`;
-      if (record === null) {
-        if (fs.existsSync(this._unresolvedFilePath)) fs.unlinkSync(this._unresolvedFilePath);
-      } else {
-        fs.writeFileSync(tmp, JSON.stringify(record, null, 2), 'utf8');
-        fs.renameSync(tmp, this._unresolvedFilePath);
-      }
-    } catch (err) {
-      console.error(`[NetsEcr3Bridge] Failed to persist unresolved state: ${err.message}`);
-    }
   }
 
   _resolveExePath(configuredPath) {
@@ -215,20 +185,17 @@ class NetsEcr3BridgeService {
 
   async getReadiness() {
     const health = await this.getHealth();
-    const hasUnresolved = Boolean(this.lastUnresolved);
-    const ready = Boolean(health.reachable && !this.isProcessing && !hasUnresolved);
+    const ready = Boolean(health.reachable && !this.isProcessing);
     return {
       success: ready,
       terminalType: 'ECR3',
       commState: health.reachable ? 'READY' : 'DISCONNECTED',
-      uiStatus: hasUnresolved ? 'UNRESOLVED_TRANSACTION' : (health.reachable ? 'READY' : 'DISCONNECTED'),
+      uiStatus: health.reachable ? 'READY' : 'DISCONNECTED',
       isRecoveryActive: false,
-      hasUnresolved,
-      unresolvedCount: hasUnresolved ? 1 : 0,
-      currentUnresolved: this.lastUnresolved,
-      blockedReason: hasUnresolved
-        ? 'Previous ECR3 transaction has UNKNOWN outcome and requires manual verification.'
-        : (!health.reachable ? 'ECR3 Bridge is not reachable.' : null),
+      hasUnresolved: false,
+      unresolvedCount: 0,
+      currentUnresolved: null,
+      blockedReason: !health.reachable ? 'ECR3 Bridge is not reachable.' : null,
       bridge: health,
     };
   }
@@ -263,8 +230,8 @@ class NetsEcr3BridgeService {
     if (norm === 'NETS_FLASHPAY') {
       return { endpoint: '/api/payment', paymode: 'FLASHPAY', paymentMethod: 'NETS_FLASHPAY' };
     }
-    if (norm === 'NETS_CARDS') {
-      return { endpoint: '/api/payment', paymode: 'NETS', paymentMethod: 'NETS_CARDS' };
+    if (norm.startsWith('NETS_')) {
+      return { endpoint: '/api/payment', paymode: 'NETS', paymentMethod: norm };
     }
     throw new Error(`Unsupported ECR3 payment mode: ${mode}`);
   }
@@ -274,12 +241,6 @@ class NetsEcr3BridgeService {
     if (!Number.isFinite(numAmt) || numAmt <= 0) {
       const err = new Error('Invalid ECR3 payment amount: must be greater than zero.');
       err.code = 'EINVALID_AMOUNT';
-      throw err;
-    }
-    if (this.lastUnresolved) {
-      const err = new Error('Previous ECR3 transaction outcome is UNKNOWN. Manual verification required.');
-      err.code = 'EUNRESOLVED_TRANSACTION';
-      err.unresolved = this.lastUnresolved;
       throw err;
     }
 
@@ -354,23 +315,13 @@ class NetsEcr3BridgeService {
           };
         }
 
-        // UNKNOWN or ERROR -> never treat as DECLINED, never retry automatically
-        this._saveUnresolved({
-          terminalType: 'ECR3',
-          paymentType: paymentMethod,
-          amount: numAmt,
-          ecrRef: data?.merchantRef || cleanRef,
-          outcome,
-          message: data?.message || 'Unknown ECR3 terminal outcome',
-          timestamp: new Date().toISOString(),
-        });
-        const unkErr = new Error(this.lastUnresolved.message);
-        unkErr.code = 'ERECONCILIATIONREQUIRED';
-        unkErr.isUncertain = true;
-        unkErr.unresolved = this.lastUnresolved;
+        // UNKNOWN or ERROR -> do not persist unresolved or block future ECR3 payments
+        const unkErr = new Error(data?.message || 'Unknown ECR3 terminal outcome');
+        unkErr.code = 'ETIMEDOUT';
+        unkErr.isTimeout = true;
         throw unkErr;
       } catch (err) {
-        if (err.code === 'ERECONCILIATIONREQUIRED') throw err;
+        if (err.code === 'ETIMEDOUT' || err.code === 'EINVALID_AMOUNT') throw err;
         if (!dispatchedToBridge) {
           console.warn(`[ECR3_BRIDGE_NOT_SENT] Payment NOT_SENT (${err.message}).`);
           err.code = err.code || 'EBRIDGE_UNAVAILABLE';
@@ -378,21 +329,11 @@ class NetsEcr3BridgeService {
           err.status = 'NOT_SENT';
           throw err;
         }
-        // Network/abort/bridge error after dispatch -> UNKNOWN
-        this._saveUnresolved({
-          terminalType: 'ECR3',
-          paymentType: paymentMethod,
-          amount: numAmt,
-          ecrRef: cleanRef,
-          outcome: 'UNKNOWN',
-          message: err.message || 'ECR3 Bridge communication error',
-          timestamp: new Date().toISOString(),
-        });
-        const unkErr = new Error(this.lastUnresolved.message);
-        unkErr.code = 'ERECONCILIATIONREQUIRED';
-        unkErr.isUncertain = true;
-        unkErr.unresolved = this.lastUnresolved;
-        throw unkErr;
+        // Network/abort/bridge error after dispatch -> throw without blocking future ECR3 payments
+        const commErr = new Error(err.message || 'ECR3 Bridge communication error');
+        commErr.code = /abort|timeout/i.test(err.message || '') ? 'ETIMEDOUT' : 'EBRIDGE_ERROR';
+        commErr.isTimeout = commErr.code === 'ETIMEDOUT';
+        throw commErr;
       } finally {
         this.isProcessing = false;
       }

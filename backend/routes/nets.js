@@ -207,10 +207,7 @@ router.post('/status', async (req, res) => {
   }
 
   // If terminal communication state is not READY, return structured state without sending new FC55
-  const rawPaymentMode = req.body?.paymentMode || (isCreditCard ? 'NETS CREDIT CARD' : isQr ? 'NETS QR' : isFlashPay ? 'NETS FLASHPAY' : 'NETS CARD');
-  const isEcr3Request = netsPaymentRouter.isEcr3Mode(rawPaymentMode);
-
-  if (!isEcr3Request && commState !== 'READY') {
+  if (commState !== 'READY') {
     return res.status(200).json({
       success: false,
       isRecoveryActive: false,

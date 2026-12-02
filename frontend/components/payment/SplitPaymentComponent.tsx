@@ -133,22 +133,22 @@ const isYeahPayCard = (modeName: string): boolean =>
 const isYeahPayTerminal = (modeName: string): boolean =>
   isYeahPayPayNow(modeName) || isYeahPayCard(modeName);
 
-/** true ONLY for NETS CARD */
+/** true ONLY for NETS CARD / NETS_CARDS */
 const isNetsCardMode = (modeName: string): boolean => {
   const norm = normalizeMode(modeName);
-  return norm === "NETS CARD" || norm === "NETSCARD";
+  return norm === "NETS CARD" || norm === "NETSCARD" || norm === "NETS_CARDS" || norm === "NETS CARDS";
 };
 
-/** true ONLY for NETS FLASHPAY */
+/** true ONLY for NETS FLASHPAY / NETS_FLASHPAY */
 const isNetsFlashPayMode = (modeName: string): boolean => {
   const norm = normalizeMode(modeName);
-  return norm === "NETS FLASHPAY" || norm === "NETSFLASHPAY" || norm === "FLASHPAY";
+  return norm === "NETS FLASHPAY" || norm === "NETSFLASHPAY" || norm === "FLASHPAY" || norm === "NETS_FLASHPAY";
 };
 
-/** true ONLY for NETS QR */
+/** true ONLY for NETS QR / NETS_QR */
 const isNetsQrMode = (modeName: string): boolean => {
   const norm = normalizeMode(modeName);
-  return norm === "NETS QR" || norm === "NETSQR";
+  return norm === "NETS QR" || norm === "NETSQR" || norm === "NETS_QR";
 };
 
 /** true ONLY for NETS CREDIT CARD */
@@ -689,7 +689,7 @@ const handleGenerateQR = async (row: SplitPaymentRow) => {
         });
         if (readyRes.ok) {
           const readiness = await readyRes.json();
-          if (readiness.isRecoveryActive || readiness.uiStatus === 'RECONCILING' || readiness.hasUnresolved || (readiness.uiStatus && readiness.uiStatus !== 'READY')) {
+          if (!normalizeMode(row.payMode).startsWith("NETS_") && (readiness.isRecoveryActive || readiness.uiStatus === 'RECONCILING' || readiness.hasUnresolved || (readiness.uiStatus && readiness.uiStatus !== 'READY'))) {
             const blockMsg = readiness.hasUnresolved
               ? 'Previous NETS transaction requires reconciliation. New payment is temporarily blocked.'
               : (readiness.blockedReason || `Terminal status: ${readiness.uiStatus}`);

@@ -10,7 +10,7 @@ function normalizePaymentMode(mode) {
 }
 
 function isEcr3Mode(mode) {
-  return ECR3_CANONICAL_MODES.has(normalizePaymentMode(mode));
+  return normalizePaymentMode(mode).startsWith('NETS_');
 }
 
 function getTerminalType() {
