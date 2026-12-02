@@ -5,17 +5,18 @@ function cleanHtmlCss(filePath) {
   if (!fs.existsSync(filePath)) return;
   let content = fs.readFileSync(filePath, 'utf8');
 
-  // 1. Remove empty rulesets like [stylesheet-group="..."]{}
-  content = content.replace(/\[stylesheet-group="[^"]*"\]\{\}\r?\n?/g, '');
+  // IMPORTANT: Preserve [stylesheet-group="..."]{} marker rules!
+  // react-native-web's createOrderedCSSStyleSheet() relies on those markers during
+  // SSR hydration; stripping them throws "Cannot read properties of undefined (reading 'rules')".
 
-  // 2. Define standard property 'appearance' for compatibility where vendor prefixes exist
+  // Define standard property 'appearance' for compatibility where vendor prefixes exist
   // e.g., -moz-appearance:textfield;-webkit-appearance:none; -> add appearance:none;
   content = content.replace(
     /(-moz-appearance:textfield;-webkit-appearance:none;)(?!appearance:)/g,
     '$1appearance:none;'
   );
 
-  // 3. Remove unknown property 'border-curve'
+  // Remove unknown property 'border-curve' without touching stylesheet-group markers
   content = content.replace(/\.r-1onu96p\{border-curve:continuous;\}\r?\n?/g, '');
   content = content.replace(/border-curve:continuous;?/g, '');
 

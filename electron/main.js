@@ -17,6 +17,92 @@ const MAX_BACKEND_RESTART_ATTEMPTS = 5;
 let backendRestartTimer = null;
 let backendHealthyResetTimer = null;
 let isRestartingBackend = false;
+let backendStartPromise = null;
+let webRequestDiagnosticsAttached = false;
+
+function resolveSmartPosLogDir() {
+  const programData = process.env.ProgramData || 'C:\\ProgramData';
+  let logDir = path.join(programData, 'SmartPOS', 'logs');
+  try {
+    if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
+    return logDir;
+  } catch {
+    logDir = path.join(app.getPath('userData'), 'logs');
+    try {
+      if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
+    } catch {}
+    return logDir;
+  }
+}
+
+function writeRendererDiagLog(level, message) {
+  const line = `[${new Date().toISOString()}] [${level}] ${message}\n`;
+  if (level === 'ERROR') {
+    console.error(`[RendererDiag] ${message}`);
+  } else {
+    console.log(`[RendererDiag] ${message}`);
+  }
+  try {
+    const logDir = resolveSmartPosLogDir();
+    const frontendLogDir = path.join(logDir, 'frontend');
+    if (!fs.existsSync(frontendLogDir)) fs.mkdirSync(frontendLogDir, { recursive: true });
+    const dateTag = new Date().toISOString().slice(0, 10);
+    const logFile = path.join(frontendLogDir, `electron-renderer-${dateTag}.log`);
+    fs.appendFileSync(logFile, line, 'utf8');
+  } catch {}
+}
+
+function attachSessionAssetDiagnostics(webContents) {
+  if (webRequestDiagnosticsAttached || !webContents || !webContents.session) return;
+  webRequestDiagnosticsAttached = true;
+  try {
+    webContents.session.webRequest.onCompleted({ urls: ['*://*/*'] }, (details) => {
+      if (details.statusCode >= 400) {
+        writeRendererDiagLog('WARN', `Asset/HTTP ${details.statusCode} [${details.resourceType}] ${details.method} ${details.url}`);
+      }
+    });
+    webContents.session.webRequest.onErrorOccurred({ urls: ['*://*/*'] }, (details) => {
+      // Ignore intentional aborts on navigation/reload
+      if (details.error === 'net::ERR_ABORTED') return;
+      writeRendererDiagLog('ERROR', `Asset/Request failed (${details.error}) [${details.resourceType}] ${details.method} ${details.url}`);
+    });
+  } catch (err) {
+    writeRendererDiagLog('WARN', `Could not attach webRequest diagnostics: ${err.message}`);
+  }
+}
+
+function attachWindowDiagnostics(win, windowName) {
+  if (!win || !win.webContents) return;
+  const wc = win.webContents;
+  attachSessionAssetDiagnostics(wc);
+
+  wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    writeRendererDiagLog('ERROR', `[${windowName}] did-fail-load code=${errorCode} desc="${errorDescription}" url="${validatedURL}" isMainFrame=${isMainFrame}`);
+  });
+
+  wc.on('render-process-gone', (_event, details) => {
+    writeRendererDiagLog('ERROR', `[${windowName}] render-process-gone reason=${details?.reason} exitCode=${details?.exitCode}`);
+  });
+
+  wc.on('console-message', (_event, level, message, line, sourceId) => {
+    // Electron levels: 0=verbose, 1=info, 2=warning, 3=error
+    if (level >= 2 || /error|exception|uncaught|failed/i.test(String(message))) {
+      const levelLabel = level >= 3 ? 'ERROR' : 'WARN';
+      writeRendererDiagLog(levelLabel, `[${windowName}] console(${level}): ${message} (${sourceId}:${line})`);
+    }
+  });
+
+  wc.on('did-finish-load', () => {
+    writeRendererDiagLog('INFO', `[${windowName}] did-finish-load url="${wc.getURL()}"`);
+  });
+}
+
+ipcMain.on('renderer-diagnostics', (_event, payload) => {
+  if (!payload) return;
+  const stackPart = payload.stack ? `\n${payload.stack}` : '';
+  const locPart = payload.filename ? ` at ${payload.filename}:${payload.lineno}:${payload.colno}` : '';
+  writeRendererDiagLog('ERROR', `[Renderer ${payload.type || 'error'}] ${payload.message}${locPart}${stackPart}`);
+});
 
 // 🔒 1. Single Instance Lock
 const gotTheLock = app.requestSingleInstanceLock();
@@ -280,12 +366,18 @@ ipcMain.handle('close-setup-window', () => {
 
 // 🚀 Start backend server with auto-recovery and crash supervision
 function startBackend() {
-  return new Promise((resolve) => {
+  if (backendStartPromise) {
+    return backendStartPromise;
+  }
+
+  backendStartPromise = new Promise((resolve) => {
     // First, check if backend is already running (e.g. on port 3000)
     checkBackendHealth('localhost', 3000, (isAlreadyRunning) => {
       if (isAlreadyRunning) {
         console.log('✅ Backend is already running on http://localhost:3000');
         backendRestartAttempts = 0;
+        isBackendReady = true;
+        backendStartPromise = null;
         return resolve();
       }
 
@@ -294,8 +386,16 @@ function startBackend() {
           'Backend Missing',
           `Could not locate backend server at:\n${serverJs}`
         );
+        backendStartPromise = null;
         app.quit();
         return;
+      }
+
+      const distIndexHtml = path.join(backendDir, 'dist', 'index.html');
+      if (!fs.existsSync(distIndexHtml)) {
+        writeRendererDiagLog('ERROR', `[FRONTEND_ENTRY_MISSING] Expected production frontend entry missing at: ${distIndexHtml}`);
+      } else {
+        writeRendererDiagLog('INFO', `[FRONTEND_ENTRY_OK] Verified production frontend entry at: ${distIndexHtml}`);
       }
 
       // Ensure any dead process reference is cleaned up before spawning
@@ -309,15 +409,7 @@ function startBackend() {
       const nodeBin = getNodeExecutable();
       console.log(`🚀 Starting backend with: ${nodeBin} at ${backendDir} (Attempt ${backendRestartAttempts + 1}/${MAX_BACKEND_RESTART_ATTEMPTS})`);
 
-      // Standardized persistent log directory for Smart POS: %ProgramData%\SmartPOS\logs
-      const programData = process.env.ProgramData || "C:\\ProgramData";
-      let logDir = path.join(programData, "SmartPOS", "logs");
-      try {
-        if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
-      } catch {
-        logDir = path.join(app.getPath("userData"), "logs");
-        if (!fs.existsSync(logDir)) fs.mkdirSync(logDir, { recursive: true });
-      }
+      const logDir = resolveSmartPosLogDir();
       const backendStartupLog = path.join(logDir, "backend-startup.log");
       let startupErrors = '';
 
@@ -340,7 +432,7 @@ function startBackend() {
       });
 
       backendProcess.on('exit', (code, signal) => {
-        const exitMsg = `[${new Date().toISOString()}] Backend process exited with code=${code}, signal=${signal}\n`;
+        const exitMsg = `[${new Date().toISOString()}] Backend process exited with code=${code}, signal=${signal}, intentionalShutdown=${isQuitting}\n`;
         try { fs.appendFileSync(backendStartupLog, exitMsg); } catch {}
 
         if (isQuitting) {
@@ -349,6 +441,7 @@ function startBackend() {
         }
 
         console.error(`⚠️ [Backend Supervisor] Backend process died unexpectedly (code: ${code}, signal: ${signal}).`);
+        backendStartPromise = null;
         handleBackendCrash(startupErrors, code);
       });
 
@@ -365,10 +458,13 @@ function startBackend() {
           }
         }, 30000);
 
+        backendStartPromise = null;
         resolve();
       });
     });
   });
+
+  return backendStartPromise;
 }
 
 /**
@@ -535,9 +631,10 @@ function createMainWindow() {
   });
 
   Menu.setApplicationMenu(null);
+  attachWindowDiagnostics(mainWindow, 'MainWindow');
 
   const targetUrl = getTargetServerUrl();
-  console.log(`🌐 [MainWindow] Connecting POS UI to: ${targetUrl}`);
+  writeRendererDiagLog('INFO', `[MainWindow] Loading targetUrl="${targetUrl}" (isPackaged=${app.isPackaged}, backendDir="${backendDir}")`);
   mainWindow.loadURL(targetUrl);
 
   mainWindow.once('ready-to-show', () => {

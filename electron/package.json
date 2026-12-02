@@ -1,6 +1,6 @@
 {
   "name": "smart-pos",
-  "version": "3.1.0",
+  "version": "3.1.2",
   "description": "Smart POS System",
   "main": "main.js",
   "author": "UniPro Solutions",
@@ -35,12 +35,27 @@
           "!*.backup*",
           "!*.dpapi*",
           "!.env.key*",
-          "!.env.bak*"
+          "!.env.bak*",
+          "!config/backups/**/*",
+          "!config/*.test.json*",
+          "!error_log.txt",
+          "!mail_debug.log",
+          "!scratch_*.js",
+          "!test_*.js"
         ]
       },
       {
         "from": "../backend/node_modules",
         "to": "backend/node_modules"
+      },
+      {
+        "from": "../nets-terminal-tester/NetsEcrBridge/bin/Release",
+        "to": "ecr3-bridge",
+        "filter": [
+          "**/*",
+          "!*.pdb",
+          "!logs/**/*"
+        ]
       },
       {
         "from": "C:/Program Files/nodejs/node.exe",

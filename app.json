@@ -2,7 +2,7 @@
   "expo": {
     "name": "Smart POS",
     "slug": "pos-1",
-    "version": "3.0.0",
+    "version": "3.1.2",
     "orientation": "default",
     "android": {
       "package": "com.smart.pos",

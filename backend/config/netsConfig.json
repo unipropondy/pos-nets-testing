@@ -16,7 +16,7 @@
   "terminalType": "ECR2_PRIME",
   "ecr3Bridge": {
     "url": "http://127.0.0.1:8787",
-    "exePath": "C:\\pos-nets-testing\\nets-terminal-tester\\NetsEcrBridge\\bin\\Release\\NetsEcrBridge.exe",
+    "exePath": "",
     "port": 8787,
     "autoStart": true,
     "timeoutMs": 120000

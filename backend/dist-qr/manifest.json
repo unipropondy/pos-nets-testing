@@ -3,7 +3,7 @@
   "name": "Smart POS Restaurant System",
   "icons": [
     {
-      "src": "/assets/images/logo_pos.png",
+      "src": "/logo_pos.png",
       "sizes": "192x192 512x512",
       "type": "image/png",
       "purpose": "any maskable"

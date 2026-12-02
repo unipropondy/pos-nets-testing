@@ -46,13 +46,39 @@ class NetsEcr3BridgeService {
     }
   }
 
+  _resolveExePath(configuredPath) {
+    const packagedPath = path.resolve(__dirname, '../../ecr3-bridge/NetsEcrBridge.exe');
+    const repoReleasePath = path.resolve(__dirname, '../../nets-terminal-tester/NetsEcrBridge/bin/Release/NetsEcrBridge.exe');
+    const repoDebugPath = path.resolve(__dirname, '../../nets-terminal-tester/NetsEcrBridge/bin/Debug/NetsEcrBridge.exe');
+
+    const raw = configuredPath ? String(configuredPath).trim() : '';
+    const isDevMachinePath = /pos-nets-testing/i.test(raw);
+
+    if (raw && !isDevMachinePath && fs.existsSync(raw)) {
+      return raw;
+    }
+    if (fs.existsSync(packagedPath)) {
+      return packagedPath;
+    }
+    if (fs.existsSync(repoReleasePath)) {
+      return repoReleasePath;
+    }
+    if (fs.existsSync(repoDebugPath)) {
+      return repoDebugPath;
+    }
+    if (raw && fs.existsSync(raw)) {
+      return raw;
+    }
+    return fs.existsSync(path.dirname(packagedPath)) ? packagedPath : repoReleasePath;
+  }
+
   _bridgeConfig() {
     const cfg = (this._getConfig && this._getConfig()) || {};
     const b = cfg.ecr3Bridge || {};
     const port = Number(b.port) || 8787;
     return {
       url: (b.url || `http://127.0.0.1:${port}`).replace(/\/+$/, ''),
-      exePath: b.exePath || 'C:\\pos-nets-testing\\nets-terminal-tester\\NetsEcrBridge\\bin\\Release\\NetsEcrBridge.exe',
+      exePath: this._resolveExePath(b.exePath),
       port,
       autoStart: b.autoStart !== false,
       timeoutMs: Number(b.timeoutMs) || 120000,
