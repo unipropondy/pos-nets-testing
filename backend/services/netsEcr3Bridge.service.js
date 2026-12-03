@@ -269,7 +269,13 @@ class NetsEcr3BridgeService {
         const outcome = String(data?.outcome || 'UNKNOWN').toUpperCase();
         const hostCode = String(data?.hostCode || '').trim();
         const approvalCode = String(data?.approvalCode || '').trim();
-        const isConclusiveApproval = outcome === 'APPROVED' && (hostCode === '00' || approvalCode.length > 0);
+        const respText = String(data?.message || '').trim().toUpperCase();
+        const isFlashPayMode = paymode === 'FLASHPAY';
+        const isConclusiveApproval = outcome === 'APPROVED' && (
+          hostCode === '00' ||
+          approvalCode.length > 0 ||
+          (isFlashPayMode && (data?.ok === true || respText.startsWith('APPROV')))
+        );
 
         if (isConclusiveApproval) {
           return {
