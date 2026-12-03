@@ -46,6 +46,9 @@ Mgo5r6wk1g3/psKWDtPmVOw5
 -----END PRIVATE KEY-----`;
         
         this.syncUrl = 'https://business.yeahpay.sg/acceptance/acceptance-mis-pos/sync';
+        // Configurable QR action names pending explicit YeahPay vendor confirmation of exact suffix
+        this.wechatAction = process.env.YEAHPAY_WECHAT_ACTION || 'TRADE.QRCODE.WXZF';
+        this.alipayAction = process.env.YEAHPAY_ALIPAY_ACTION || 'TRADE.QRCODE.ZFBZF';
     }
 
     async processPayNowPayment({ amount, deviceSn, salt, appId }) {
@@ -94,7 +97,85 @@ Mgo5r6wk1g3/psKWDtPmVOw5
         });
     }
 
-    async sendRequest({ action, data, deviceSn, salt, appId }) {
+    async processWeChatPayment({ amount, deviceSn, salt, appId, bizOrderId, numberOfCopiesToPrint }) {
+        console.log('🔵 processWeChatPayment (WXZF) called');
+        const orderId = bizOrderId || `WXZF${Date.now()}${Math.random().toString(36).substr(2, 8)}`;
+        const paymentRequest = {
+            amount: amount.toString(),
+            bizOrderId: orderId
+        };
+        if (Number.isInteger(numberOfCopiesToPrint)) {
+            paymentRequest.numberOfCopiesToPrint = numberOfCopiesToPrint;
+        }
+        return await this.sendRequest({
+            action: this.wechatAction,
+            data: { paymentRequest },
+            deviceSn,
+            salt,
+            appId,
+            bizOrderId: orderId,
+            isQrPayment: true
+        });
+    }
+
+    async processAlipayPayment({ amount, deviceSn, salt, appId, bizOrderId, numberOfCopiesToPrint }) {
+        console.log('🔵 processAlipayPayment (ZFBZF) called');
+        const orderId = bizOrderId || `ZFBZF${Date.now()}${Math.random().toString(36).substr(2, 8)}`;
+        const paymentRequest = {
+            amount: amount.toString(),
+            bizOrderId: orderId
+        };
+        if (Number.isInteger(numberOfCopiesToPrint)) {
+            paymentRequest.numberOfCopiesToPrint = numberOfCopiesToPrint;
+        }
+        return await this.sendRequest({
+            action: this.alipayAction,
+            data: { paymentRequest },
+            deviceSn,
+            salt,
+            appId,
+            bizOrderId: orderId,
+            isQrPayment: true
+        });
+    }
+
+    async queryOrder({ bizOrderId, bizRefundId = '', deviceSn, salt, appId }) {
+        console.log('🔍 queryOrder (TRADE.QUERY.ORDER) called:', bizOrderId);
+        return await this.sendRequest({
+            action: 'TRADE.QUERY.ORDER',
+            data: {
+                orderQueryRequest: {
+                    bizOrderId,
+                    bizRefundId: bizRefundId || ''
+                }
+            },
+            deviceSn,
+            salt,
+            appId,
+            bizOrderId
+        });
+    }
+
+    async refundQrOrder({ amount, bizOrderId, bizRefundId, deviceSn, salt, appId }) {
+        console.log('↩️ refundQrOrder (TRADE.SCAN.REFUND) called:', { bizOrderId, bizRefundId, amount });
+        const refundId = bizRefundId || `REF${Date.now()}${Math.random().toString(36).substr(2, 8)}`;
+        return await this.sendRequest({
+            action: 'TRADE.SCAN.REFUND',
+            data: {
+                reversalRequest: {
+                    amount: amount.toString(),
+                    bizOrderId,
+                    bizRefundId: refundId
+                }
+            },
+            deviceSn,
+            salt,
+            appId,
+            bizOrderId
+        });
+    }
+
+    async sendRequest({ action, data, deviceSn, salt, appId, bizOrderId = null, isQrPayment = false }) {
         console.log(`[YeahPay] Sending ${action} for device ${deviceSn}`);
         
         const aesKey = crypto.randomBytes(16);
@@ -159,16 +240,57 @@ Mgo5r6wk1g3/psKWDtPmVOw5
             
             const parsed = JSON.parse(decryptedData);
             console.log('[YeahPay] Response:', parsed);
-            
+
+            // Verify response securityTrailer.sign when salt and sign are present
+            const responseSign = response.data?.securityTrailer?.sign;
+            if (salt && responseSign) {
+                const sortedResp = this.sortObjectKeys(parsed);
+                const expectedSign = crypto.createHash('sha256').update(salt + JSON.stringify(sortedResp)).digest('hex');
+                if (expectedSign !== responseSign) {
+                    console.error('[YeahPay] Response signature verification failed');
+                    return {
+                        success: false,
+                        code: -1,
+                        msg: 'Response signature verification failed',
+                        signatureValid: false,
+                        bizOrderId,
+                        data: parsed
+                    };
+                }
+            }
+
+            // Evaluate final payment status for QR transactions:
+            // tradeScanPaymentResponse.status: -1=failed, 1=to be paid, 2=succeeded, 3=closed
+            const scanResp = parsed.tradeScanPaymentResponse;
+            let isSuccess = parsed.code === 0;
+            let isPending = false;
+            if (scanResp && scanResp.status !== undefined && scanResp.status !== null) {
+                const scanStatus = Number(scanResp.status);
+                if (scanStatus === 2) {
+                    isSuccess = parsed.code === 0;
+                } else if (scanStatus === 1) {
+                    isSuccess = false;
+                    isPending = true;
+                } else {
+                    isSuccess = false;
+                }
+            } else if (isQrPayment && parsed.code === 0 && parsed.refundStatus === undefined) {
+                // If QR payment response has code === 0 but no tradeScanPaymentResponse.status,
+                // preserve existing PayNow behavior only if not strictly WXZF/ZFBZF, or expose status
+                isSuccess = parsed.code === 0;
+            }
+
             return { 
-                success: parsed.code === 0, 
+                success: isSuccess, 
+                pending: isPending,
                 code: parsed.code, 
                 msg: parsed.msg, 
+                bizOrderId,
                 data: parsed 
             };
         } catch (error) {
             console.error('YeahPay request error:', error.message);
-            return { success: false, code: -1, msg: error.message };
+            return { success: false, code: -1, msg: error.message, bizOrderId };
         }
     }
 

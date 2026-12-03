@@ -9,7 +9,7 @@ const FIXED_APP_ID = process.env.APP_ID || 'bin38m42efz4ta6f';
 // ✅ CREATE INSTANCE with config
 const yeahpayService = new YeahPayService();
 
-function broadcastTerminalStatus(io, tableId, amount, isCard, result, isSplit, splitRowId) {
+function broadcastTerminalStatus(io, tableId, amount, isCardOrMethod, result, isSplit, splitRowId) {
     if (!io) return;
     const targetTableId = tableId || "COUNTER";
     
@@ -17,9 +17,12 @@ function broadcastTerminalStatus(io, tableId, amount, isCard, result, isSplit, s
     let message = "";
     const responseCode = result.code;
     
-    if (result.success || responseCode === 0) {
+    if (result.success) {
         status = "success";
         message = `✅ $${parseFloat(amount).toFixed(2)} paid successfully`;
+    } else if (result.pending) {
+        status = "pending";
+        message = `⏳ Payment pending customer confirmation`;
     } else if (responseCode === -1027) {
         status = "cancelled";
         message = `❌ Transaction cancelled on terminal`;
@@ -31,6 +34,10 @@ function broadcastTerminalStatus(io, tableId, amount, isCard, result, isSplit, s
         message = `❌ ${result.msg || result.error || 'Payment declined'}`;
     }
 
+    const method = typeof isCardOrMethod === 'string'
+        ? isCardOrMethod
+        : (isCardOrMethod ? 'YEAHPAY CARD' : 'YEAHPAY PAYNOW');
+
     console.log(`🔌 [Server] Broadcasting terminal sync for Table ${targetTableId} → Status: ${status}`);
     io.emit("terminal_payment_sync", {
         tableId: targetTableId,
@@ -38,7 +45,7 @@ function broadcastTerminalStatus(io, tableId, amount, isCard, result, isSplit, s
             tableId: targetTableId,
             status,
             message,
-            method: isCard ? 'YEAHPAY CARD' : 'YEAHPAY PAYNOW',
+            method,
             total: parseFloat(amount) || 0,
             isSplit: !!isSplit,
             splitRowId
@@ -118,6 +125,95 @@ router.post('/card-payment', async (req, res) => {
         broadcastTerminalStatus(req.io, req.body.tableId, req.body.amount, true, failResult, req.body.isSplit, req.body.splitRowId);
         
         res.status(500).json(failResult);
+    }
+});
+
+// YeahPay WeChat Pay (WXZF)
+router.post('/wechat-payment', async (req, res) => {
+    try {
+        const { amount, deviceSn, salt, tableId, isSplit, splitRowId, bizOrderId, numberOfCopiesToPrint } = req.body;
+        if (!deviceSn) {
+            return res.status(400).json({ success: false, code: -1, msg: 'DeviceSN is required' });
+        }
+        const result = await yeahpayService.processWeChatPayment({
+            amount,
+            deviceSn,
+            salt,
+            appId: FIXED_APP_ID,
+            bizOrderId,
+            numberOfCopiesToPrint
+        });
+        broadcastTerminalStatus(req.io, tableId, amount, 'YEAHPAY WECHAT PAY', result, isSplit, splitRowId);
+        res.json(result);
+    } catch (error) {
+        const failResult = { success: false, code: -1, msg: error.message };
+        broadcastTerminalStatus(req.io, req.body.tableId, req.body.amount, 'YEAHPAY WECHAT PAY', failResult, req.body.isSplit, req.body.splitRowId);
+        res.status(500).json(failResult);
+    }
+});
+
+// YeahPay Alipay (ZFBZF)
+router.post('/alipay-payment', async (req, res) => {
+    try {
+        const { amount, deviceSn, salt, tableId, isSplit, splitRowId, bizOrderId, numberOfCopiesToPrint } = req.body;
+        if (!deviceSn) {
+            return res.status(400).json({ success: false, code: -1, msg: 'DeviceSN is required' });
+        }
+        const result = await yeahpayService.processAlipayPayment({
+            amount,
+            deviceSn,
+            salt,
+            appId: FIXED_APP_ID,
+            bizOrderId,
+            numberOfCopiesToPrint
+        });
+        broadcastTerminalStatus(req.io, tableId, amount, 'YEAHPAY ALIPAY', result, isSplit, splitRowId);
+        res.json(result);
+    } catch (error) {
+        const failResult = { success: false, code: -1, msg: error.message };
+        broadcastTerminalStatus(req.io, req.body.tableId, req.body.amount, 'YEAHPAY ALIPAY', failResult, req.body.isSplit, req.body.splitRowId);
+        res.status(500).json(failResult);
+    }
+});
+
+// YeahPay Order Inquiry (TRADE.QUERY.ORDER)
+router.post('/query', async (req, res) => {
+    try {
+        const { bizOrderId, bizRefundId, deviceSn, salt } = req.body;
+        if (!deviceSn || !bizOrderId) {
+            return res.status(400).json({ success: false, code: -1, msg: 'deviceSn and bizOrderId are required' });
+        }
+        const result = await yeahpayService.queryOrder({
+            bizOrderId,
+            bizRefundId,
+            deviceSn,
+            salt,
+            appId: FIXED_APP_ID
+        });
+        res.json(result);
+    } catch (error) {
+        res.status(500).json({ success: false, code: -1, msg: error.message });
+    }
+});
+
+// YeahPay QR Refund (TRADE.SCAN.REFUND)
+router.post('/refund', async (req, res) => {
+    try {
+        const { amount, bizOrderId, bizRefundId, deviceSn, salt } = req.body;
+        if (!deviceSn || !bizOrderId || !amount) {
+            return res.status(400).json({ success: false, code: -1, msg: 'deviceSn, bizOrderId, and amount are required' });
+        }
+        const result = await yeahpayService.refundQrOrder({
+            amount,
+            bizOrderId,
+            bizRefundId,
+            deviceSn,
+            salt,
+            appId: FIXED_APP_ID
+        });
+        res.json(result);
+    } catch (error) {
+        res.status(500).json({ success: false, code: -1, msg: error.message });
     }
 });
 

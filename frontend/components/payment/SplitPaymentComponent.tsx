@@ -128,10 +128,20 @@ const isYeahPayPayNow = (modeName: string): boolean =>
 const isYeahPayCard = (modeName: string): boolean =>
   normalizeMode(modeName) === "YEAHPAY CARD";
 
-/** true for EITHER YeahPay terminal mode — these are the ONLY modes
+/** true ONLY for "Yeahpay WeChat Pay" / "Yeahpay WeChat" */
+const isYeahPayWeChat = (modeName: string): boolean => {
+  const norm = normalizeMode(modeName);
+  return norm === "YEAHPAY WECHAT PAY" || norm === "YEAHPAY WECHAT";
+};
+
+/** true ONLY for "Yeahpay Alipay" */
+const isYeahPayAlipay = (modeName: string): boolean =>
+  normalizeMode(modeName) === "YEAHPAY ALIPAY";
+
+/** true for ANY YeahPay terminal mode — these are the ONLY modes
  *  that should ask for Device SN or call the terminal */
 const isYeahPayTerminal = (modeName: string): boolean =>
-  isYeahPayPayNow(modeName) || isYeahPayCard(modeName);
+  isYeahPayPayNow(modeName) || isYeahPayCard(modeName) || isYeahPayWeChat(modeName) || isYeahPayAlipay(modeName);
 
 /** true ONLY for NETS CARD / NETS_CARDS */
 const isNetsCardMode = (modeName: string): boolean => {
@@ -858,10 +868,14 @@ const handleGenerateQR = async (row: SplitPaymentRow) => {
       });
     }
 
-    // Endpoint: "Yeahpay Card" → card-payment, "Yeahpay Paynow" → paynow-payment
+    // Endpoint: "Yeahpay Card" → card-payment, "Yeahpay WeChat" → wechat-payment, "Yeahpay Alipay" → alipay-payment, "Yeahpay Paynow" → paynow-payment
     const endpoint = isYeahPayCard(row.payMode)
       ? '/api/yeahpay/card-payment'
-      : '/api/yeahpay/paynow-payment';
+      : isYeahPayWeChat(row.payMode)
+        ? '/api/yeahpay/wechat-payment'
+        : isYeahPayAlipay(row.payMode)
+          ? '/api/yeahpay/alipay-payment'
+          : '/api/yeahpay/paynow-payment';
 
     const response = await fetch(`${API_URL}${endpoint}`, {
       method: 'POST',
@@ -887,7 +901,7 @@ const handleGenerateQR = async (row: SplitPaymentRow) => {
     const ctx = useOrderContextStore.getState().currentOrder;
     const tblId = ctx?.tableId?.toString();
 
-    if (result.success || responseCode === 0) {
+    if (result.success) {
       if (tblId && ongoingSplitSessions[tblId]) {
         ongoingSplitSessions[tblId].status = "success";
         ongoingSplitSessions[tblId].onUpdate?.("success");

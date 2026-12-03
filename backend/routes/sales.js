@@ -214,6 +214,8 @@ const normalizePayMode = (paymentMethod = "CASH") => {
   // YeahPay terminal modes — MUST be exact; never fall through to generic CARD/PAYNOW
   if (raw === "YEAHPAY PAYNOW" || raw.includes("YEAHPAY PAYNOW")) return "YEAHPAY PAYNOW";
   if (raw === "YEAHPAY CARD" || raw.includes("YEAHPAY CARD")) return "YEAHPAY CARD";
+  if (raw === "YEAHPAY WECHAT PAY" || raw === "YEAHPAY WECHAT" || raw.includes("YEAHPAY WECHAT")) return "YEAHPAY WECHAT PAY";
+  if (raw === "YEAHPAY ALIPAY" || raw.includes("YEAHPAY ALIPAY")) return "YEAHPAY ALIPAY";
 
   // Standard payment modes — exact matches
   if (raw === "CARD" || raw === "VISA" || raw === "MASTER" || raw === "MASTERCARD" || raw === "AMEX" || raw === "DINERS") return "CARD";

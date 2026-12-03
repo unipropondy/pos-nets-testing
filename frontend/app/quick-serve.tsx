@@ -2122,7 +2122,15 @@ export default function QuickServePOSScreen() {
       setTerminalMessage(`Processing payment on terminal (${deviceSn})...\nWaiting for customer response...`);
 
       const isCard = normMethod.includes("CARD");
-      const endpoint = isCard ? "/api/yeahpay/card-payment" : "/api/yeahpay/paynow-payment";
+      const isWeChat = normMethod.includes("WECHAT");
+      const isAlipay = normMethod.includes("ALIPAY");
+      const endpoint = isCard
+        ? "/api/yeahpay/card-payment"
+        : isWeChat
+          ? "/api/yeahpay/wechat-payment"
+          : isAlipay
+            ? "/api/yeahpay/alipay-payment"
+            : "/api/yeahpay/paynow-payment";
       const activeTableId = selectedTable ? String(selectedTable.id || selectedTable.TableId || "") : "";
 
       try {
@@ -2144,7 +2152,7 @@ export default function QuickServePOSScreen() {
         const result = await response.json();
         const responseCode = result.code;
 
-        if (result.success || responseCode === 0) {
+        if (result.success) {
           setTerminalStatus("success");
           setTerminalMessage(`Paid successfully via ${selectedPaymentMethod}!`);
           setTimeout(() => {

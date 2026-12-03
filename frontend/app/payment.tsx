@@ -1565,9 +1565,11 @@ export default function PaymentScreen() {
     // Use exact normalized mode names — ONLY "Yeahpay Paynow" and "Yeahpay Card"
     // should trigger the YeahPay terminal and require Device SN.
     const _methodNorm      = pmNormalize(method);
-    const isYeahPayPayNow  = _methodNorm === "YEAHPAY PAYNOW";
+    const isYeahPayPayNow   = _methodNorm === "YEAHPAY PAYNOW";
     const isYeahPayCardMode = _methodNorm === "YEAHPAY CARD";
-    const isYeahPay        = isYeahPayPayNow || isYeahPayCardMode;
+    const isYeahPayWeChat   = _methodNorm === "YEAHPAY WECHAT PAY" || _methodNorm === "YEAHPAY WECHAT";
+    const isYeahPayAlipay   = _methodNorm === "YEAHPAY ALIPAY";
+    const isYeahPay         = isYeahPayPayNow || isYeahPayCardMode || isYeahPayWeChat || isYeahPayAlipay;
 
     // Exact matching for NETS terminal modes: "NETS CARD", "NETS FLASHPAY", "NETS QR", and "NETS CREDIT CARD"
     const isNetsQrMode         = _methodNorm === "NETS QR" || _methodNorm === "NETSQR" || _methodNorm === "NETS_QR";
@@ -1847,7 +1849,13 @@ export default function PaymentScreen() {
         return;
       }
 
-      const endpoint = isYeahPayCardMode ? '/api/yeahpay/card-payment' : '/api/yeahpay/paynow-payment';
+      const endpoint = isYeahPayCardMode
+        ? '/api/yeahpay/card-payment'
+        : isYeahPayWeChat
+          ? '/api/yeahpay/wechat-payment'
+          : isYeahPayAlipay
+            ? '/api/yeahpay/alipay-payment'
+            : '/api/yeahpay/paynow-payment';
       
       const fetchPromise = (async () => {
         try {
@@ -1871,9 +1879,12 @@ export default function PaymentScreen() {
           let status: "success" | "cancelled" | "failed" = "failed";
           let message = "";
 
-          if (result.success || responseCode === 0) {
+          if (result.success) {
             status = "success";
             message = `✅ ${currencySymbol}${total.toFixed(2)} paid successfully via ${method}`;
+          } else if (result.pending) {
+            status = "failed";
+            message = `⏳ Payment pending customer confirmation`;
           } else if (responseCode === -1027) {
             status = "cancelled";
             message = `❌ Transaction cancelled on terminal`;
@@ -1898,9 +1909,11 @@ export default function PaymentScreen() {
             handleTerminalPaymentSuccess(method, total, message);
           } else if (status === "cancelled") {
             setPaymentMessage(message);
-            Alert.alert('❌ Transaction Cancelled', 'Payment was cancelled on the terminal. Please try again.');
             if (context?.tableId) {
-              useTerminalPaymentStore.getState().clearSession(String(context.tableId));
+              const tblIdStr = String(context.tableId);
+              setTimeout(() => {
+                useTerminalPaymentStore.getState().clearSession(tblIdStr);
+              }, 1500);
             }
             delete ongoingPayments[cacheKey];
           } else {
@@ -2225,7 +2238,12 @@ export default function PaymentScreen() {
           }
           // Terminal integrations: payment was already called directly, mark as pre-processed
           const _mNorm = method.trim().toUpperCase();
-          const _isYeahPayFinal = _mNorm === "YEAHPAY PAYNOW" || _mNorm === "YEAHPAY CARD";
+          const _isYeahPayFinal =
+            _mNorm === "YEAHPAY PAYNOW" ||
+            _mNorm === "YEAHPAY CARD" ||
+            _mNorm === "YEAHPAY WECHAT PAY" ||
+            _mNorm === "YEAHPAY WECHAT" ||
+            _mNorm === "YEAHPAY ALIPAY";
           const _isNetsFinal = _mNorm === "NETS CARD" || _mNorm === "NETSCARD" || _mNorm === "NETS FLASHPAY" || _mNorm === "NETSFLASHPAY" || _mNorm === "FLASHPAY" || _mNorm === "NETS QR" || _mNorm === "NETSQR" || _mNorm === "NETS CREDIT CARD" || _mNorm === "NETSCREDITCARD" || _mNorm === "NETSCREDIT";
           finalPayments.push({
             payModeId,

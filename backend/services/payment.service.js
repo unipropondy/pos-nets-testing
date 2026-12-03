@@ -72,7 +72,7 @@ async function processSplitPayments({
     // 🆕 CHECK: Is YeahPay enabled?
     // ============================================================
     let gatewayResponse = null;
-    let gatewayReferenceNo = null;
+    let gatewayReferenceNo = payment.referenceNo || null;
     let isYeahPay = false;
 
     // ✅✅✅ CRITICAL CHECK - YeahPay Enabled?
@@ -108,6 +108,8 @@ async function processSplitPayments({
       const _pmNorm = payModeName.trim().toUpperCase();
       const _isYeahPayPayNow = _pmNorm === 'YEAHPAY PAYNOW';
       const _isYeahPayCard   = _pmNorm === 'YEAHPAY CARD';
+      const _isYeahPayWeChat = _pmNorm === 'YEAHPAY WECHAT PAY' || _pmNorm === 'YEAHPAY WECHAT';
+      const _isYeahPayAlipay = _pmNorm === 'YEAHPAY ALIPAY';
 
       // ✅ DETERMINE ACTION
       let action;
@@ -117,6 +119,12 @@ async function processSplitPayments({
       } else if (_isYeahPayCard) {
         action = 'TRADE.CARD.CONSUME';
         console.log(`🔄 [YEAHPAY] Action: Card Payment`);
+      } else if (_isYeahPayWeChat) {
+        action = yeahpay.wechatAction;
+        console.log(`🔄 [YEAHPAY] Action: WeChat Pay (WXZF)`);
+      } else if (_isYeahPayAlipay) {
+        action = yeahpay.alipayAction;
+        console.log(`🔄 [YEAHPAY] Action: Alipay (ZFBZF)`);
       } else {
         throw new Error(`YeahPay not supported for payment mode: ${payModeName}`);
       }
@@ -141,6 +149,22 @@ async function processSplitPayments({
                 deviceSn: dbPaymode.DeviceSN,
                 salt: dbPaymode.DeviceSalt,
                 appId: config.appId
+            });
+        } else if (_isYeahPayWeChat) {
+            gatewayResponse = await yeahpay.processWeChatPayment({
+                amount: amount,
+                deviceSn: dbPaymode.DeviceSN,
+                salt: dbPaymode.DeviceSalt,
+                appId: config.appId,
+                bizOrderId: referenceId
+            });
+        } else if (_isYeahPayAlipay) {
+            gatewayResponse = await yeahpay.processAlipayPayment({
+                amount: amount,
+                deviceSn: dbPaymode.DeviceSN,
+                salt: dbPaymode.DeviceSalt,
+                appId: config.appId,
+                bizOrderId: referenceId
             });
         }
 
