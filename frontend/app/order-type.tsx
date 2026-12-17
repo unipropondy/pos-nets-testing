@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import HeaderClock from "../components/HeaderClock";
 import {
   View,
   Text,
@@ -49,7 +50,6 @@ export default function OrderTypeSelectionScreen() {
   );
 
   const [showQuickServeModal, setShowQuickServeModal] = useState(false);
-  const [currentTime, setCurrentTime] = useState<string>("");
   const [currentDate, setCurrentDate] = useState<string>("");
   const [hoveredCard, setHoveredCard] = useState<number | null>(null);
   const [showServerModal, setShowServerModal] = useState<boolean>(false);
@@ -90,18 +90,9 @@ export default function OrderTypeSelectionScreen() {
         year: "numeric",
       };
       setCurrentDate(now.toLocaleDateString("en-US", dateOptions));
-
-      const timeOptions: Intl.DateTimeFormatOptions = {
-        hour: "2-digit",
-        minute: "2-digit",
-        hour12: true,
-      };
-      setCurrentTime(now.toLocaleTimeString("en-US", timeOptions));
     };
 
     updateDateTime();
-    const interval = setInterval(updateDateTime, 1000);
-    return () => clearInterval(interval);
   }, []);
 
   if (isWaiterUser || (settings && settings.enableQuickServe === false)) {
@@ -181,7 +172,7 @@ export default function OrderTypeSelectionScreen() {
               <View style={styles.dateTimeDivider} />
               <View style={styles.badgeItem}>
                 <Ionicons name="time-outline" size={13} color="#FF9500" />
-                <Text style={styles.dateTimeText}>{currentTime}</Text>
+                <HeaderClock style={styles.dateTimeText} />
               </View>
             </View>
           </View>

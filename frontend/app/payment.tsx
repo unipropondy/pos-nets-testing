@@ -5,7 +5,8 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
-  FlatList,
+  Animated,
+  Easing,
   KeyboardAvoidingView,
   Modal,
   Platform,
@@ -17,18 +18,15 @@ import {
   TouchableOpacity,
   TouchableWithoutFeedback,
   useWindowDimensions,
-  View,
-  Animated,
-  Easing,
+  View
 } from "react-native";
 import QRCode from "react-native-qrcode-svg";
 import { SafeAreaView } from "react-native-safe-area-context";
-import AsyncStorage from "@react-native-async-storage/async-storage";
+import CancelOrderModal from "../components/CancelOrderModal";
 import { useToast } from "../components/Toast";
+import WindowControls from "../components/WindowControls";
 import { Fonts } from "../constants/Fonts";
 import { Theme } from "../constants/theme";
-import WindowControls from "../components/WindowControls";
-import CancelOrderModal from "../components/CancelOrderModal";
 
 import PayNowPaymentModal from "../components/payment/PayNowPaymentModal";
 import SplitPaymentComponent from "../components/payment/SplitPaymentComponent";
@@ -38,7 +36,7 @@ import {
   useActiveOrdersStore,
 } from "../stores/activeOrdersStore";
 import { useAuthStore } from "../stores/authStore";
-import { useCartStore, getContextId } from "../stores/cartStore";
+import { getContextId, useCartStore } from "../stores/cartStore";
 import type { CompanySettings } from "../stores/companySettingsStore";
 import { useCompanySettingsStore } from "../stores/companySettingsStore";
 import { useGeneralSettingsStore } from "../stores/generalSettingsStore";
@@ -47,11 +45,10 @@ import type { CachedPaymentMethod } from "../stores/paymentSettingsStore";
 import { usePaymentSettingsStore } from "../stores/paymentSettingsStore";
 import { useQuickCashStore } from "../stores/quickCashStore";
 import { useServiceChargeOverrideStore } from "../stores/serviceChargeOverrideStore";
+import { useTableNavigationStore } from "../stores/tableNavigationStore";
 import { useTableStatusStore } from "../stores/tableStatusStore";
 import { useTerminalPaymentStore } from "../stores/terminalPaymentStore";
-import { useTableNavigationStore } from "../stores/tableNavigationStore";
 import { CustomerDisplaySync } from "../utils/CustomerDisplaySync";
-import CashDrawerService from "../services/CashDrawerService";
 
 // --- ROTATING SYNC ICON COMPONENT ---
 const RotatingSyncIcon = ({ size = 16, color = "#3b82f6" }: { size?: number; color?: string }) => {
@@ -341,7 +338,7 @@ export default function PaymentScreen() {
   const [processing, setProcessing] = useState(false);
   const [checkoutSessionId, setCheckoutSessionId] = useState(() => {
     // Generate standard GUID format for SettlementID and Idempotency key
-    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
       const r = Math.random() * 16 | 0, v = c === 'x' ? r : (r & 0x3 | 0x8);
       return v.toString(16);
     });
@@ -885,7 +882,7 @@ export default function PaymentScreen() {
         // Reset Customer Display to idle
         try {
           CustomerDisplaySync.syncIdle();
-        } catch (_) {}
+        } catch (_) { }
 
         // Local state & session cleanup
         if (context) {
@@ -1053,23 +1050,23 @@ export default function PaymentScreen() {
       // PERFORMANCE: Run table/order ID fetch in parallel with payment settings fetch
       const tablePromise = context?.tableId
         ? (async () => {
-            try {
-              const res = await fetch(`${API_URL}/api/tables/${context.tableId}`);
-              const data = await res.json();
-              const oid = data.table?.currentOrderId || data.table?.CurrentOrderId;
-              if (data.success && oid) {
-                useCartStore.getState().setTableOrderId(context.tableId!, oid);
-              }
-              // Fetch the cart items from the database to ensure they are loaded on direct routing
-              const curCtx = (context ? getContextId(context) : null) || useCartStore.getState().currentContextId;
-              const curItems = curCtx ? (useCartStore.getState().carts[curCtx] || []) : [];
-              if (curItems.length === 0) {
-                await useCartStore.getState().fetchCartFromDB(context.tableId!, true);
-              }
-            } catch (err) {
-              console.error("Failed to sync official Order ID and Cart:", err);
+          try {
+            const res = await fetch(`${API_URL}/api/tables/${context.tableId}`);
+            const data = await res.json();
+            const oid = data.table?.currentOrderId || data.table?.CurrentOrderId;
+            if (data.success && oid) {
+              useCartStore.getState().setTableOrderId(context.tableId!, oid);
             }
-          })()
+            // Fetch the cart items from the database to ensure they are loaded on direct routing
+            const curCtx = (context ? getContextId(context) : null) || useCartStore.getState().currentContextId;
+            const curItems = curCtx ? (useCartStore.getState().carts[curCtx] || []) : [];
+            if (curItems.length === 0) {
+              await useCartStore.getState().fetchCartFromDB(context.tableId!, true);
+            }
+          } catch (err) {
+            console.error("Failed to sync official Order ID and Cart:", err);
+          }
+        })()
         : Promise.resolve();
 
       // Wait for both to finish before applying payment methods from cache
@@ -1079,8 +1076,13 @@ export default function PaymentScreen() {
     init();
   }, []);
 
-  // 🔄 REVALIDATE: Refresh payment methods every time checkout screen gains focus
+  // 🔄 REVALIDATE: Refresh payment methods when returning to checkout screen (skip duplicate on initial mount)
+  const hasMountedFocusRef = React.useRef(false);
   useEffect(() => {
+    if (!hasMountedFocusRef.current) {
+      hasMountedFocusRef.current = true;
+      return;
+    }
     if (isFocused) {
       usePaymentSettingsStore.getState().fetchPaymentMethods();
     }
@@ -1168,7 +1170,7 @@ export default function PaymentScreen() {
         const isTakeawayItem = isTakeawayOrder || Boolean(item.isTakeaway || item.IsTakeaway || item.isTakeAway || item.IsTakeAway || String(item.isTakeaway) === "1" || String(item.IsTakeaway) === "1" || String(item.isTakeAway) === "1" || String(item.IsTakeAway) === "1");
         const isSC =
           !isTakeawayItem && (Number(item.isServiceCharge) === 1 || item.isServiceCharge === true);
-        
+
         let itemTWCharge = 0;
         if (isTakeawayItem) {
           const dishSpecificTW = Number(item.takeawayCharge ?? item.TakeawayCharge ?? 0);
@@ -1338,7 +1340,7 @@ export default function PaymentScreen() {
       // "Yeahpay Paynow" with plain "Paynow" and "Yeahpay Card" with plain "Card".
       const _nm = pmNormalize(method);
       const _isYeahPayPayNow = _nm === "YEAHPAY PAYNOW";
-      const _isYeahPayCard   = _nm === "YEAHPAY CARD";
+      const _isYeahPayCard = _nm === "YEAHPAY CARD";
 
       let displayPaymentMethod = method;
       if (_isYeahPayPayNow) {
@@ -1558,25 +1560,25 @@ export default function PaymentScreen() {
   const confirmPayment = async () => {
     if (processing) return;
 
-    const selectedMethod = paymentMethods.find(m => 
+    const selectedMethod = paymentMethods.find(m =>
       m.payMode.trim().toUpperCase() === method.trim().toUpperCase() ||
       pmNormalize(m.payMode) === pmNormalize(method)
     );
     // Use exact normalized mode names — ONLY "Yeahpay Paynow" and "Yeahpay Card"
     // should trigger the YeahPay terminal and require Device SN.
-    const _methodNorm      = pmNormalize(method);
-    const isYeahPayPayNow   = _methodNorm === "YEAHPAY PAYNOW";
+    const _methodNorm = pmNormalize(method);
+    const isYeahPayPayNow = _methodNorm === "YEAHPAY PAYNOW";
     const isYeahPayCardMode = _methodNorm === "YEAHPAY CARD";
-    const isYeahPayWeChat   = _methodNorm === "YEAHPAY WECHAT PAY" || _methodNorm === "YEAHPAY WECHAT";
-    const isYeahPayAlipay   = _methodNorm === "YEAHPAY ALIPAY";
-    const isYeahPay         = isYeahPayPayNow || isYeahPayCardMode || isYeahPayWeChat || isYeahPayAlipay;
+    const isYeahPayWeChat = _methodNorm === "YEAHPAY WECHAT PAY" || _methodNorm === "YEAHPAY WECHAT";
+    const isYeahPayAlipay = _methodNorm === "YEAHPAY ALIPAY";
+    const isYeahPay = isYeahPayPayNow || isYeahPayCardMode || isYeahPayWeChat || isYeahPayAlipay;
 
     // Exact matching for NETS terminal modes: "NETS CARD", "NETS FLASHPAY", "NETS QR", and "NETS CREDIT CARD"
-    const isNetsQrMode         = _methodNorm === "NETS QR" || _methodNorm === "NETSQR" || _methodNorm === "NETS_QR";
-    const isNetsCardMode       = _methodNorm === "NETS CARD" || _methodNorm === "NETSCARD" || _methodNorm === "NETS_CARDS" || _methodNorm === "NETS CARDS";
-    const isNetsFlashPayMode   = _methodNorm === "NETS FLASHPAY" || _methodNorm === "NETSFLASHPAY" || _methodNorm === "FLASHPAY" || _methodNorm === "NETS_FLASHPAY";
+    const isNetsQrMode = _methodNorm === "NETS QR" || _methodNorm === "NETSQR" || _methodNorm === "NETS_QR";
+    const isNetsCardMode = _methodNorm === "NETS CARD" || _methodNorm === "NETSCARD" || _methodNorm === "NETS_CARDS" || _methodNorm === "NETS CARDS";
+    const isNetsFlashPayMode = _methodNorm === "NETS FLASHPAY" || _methodNorm === "NETSFLASHPAY" || _methodNorm === "FLASHPAY" || _methodNorm === "NETS_FLASHPAY";
     const isNetsCreditCardMode = _methodNorm === "NETS CREDIT CARD" || _methodNorm === "NETSCREDITCARD" || _methodNorm === "NETSCREDIT";
-    const isNets               = isNetsQrMode || isNetsCardMode || isNetsFlashPayMode || isNetsCreditCardMode;
+    const isNets = isNetsQrMode || isNetsCardMode || isNetsFlashPayMode || isNetsCreditCardMode;
 
     // ==========================================
     // 💳 NETS ECR II DIRECT TERMINAL CALL (SEPARATE FLOWS)
@@ -1856,7 +1858,7 @@ export default function PaymentScreen() {
           : isYeahPayAlipay
             ? '/api/yeahpay/alipay-payment'
             : '/api/yeahpay/paynow-payment';
-      
+
       const fetchPromise = (async () => {
         try {
           const response = await fetch(`${API_URL}${endpoint}`, {
@@ -2033,7 +2035,7 @@ export default function PaymentScreen() {
       if (isLimitExceeded) {
         const isAdminOrManager =
           user?.role === "ADMIN" || user?.role === "MANAGER";
-         if (isAdminOrManager) {
+        if (isAdminOrManager) {
           Alert.alert(
             "Prepaid Amount Exceeded",
             `Transaction total of ${currencySymbol}${total.toFixed(2)} exceeds available balance of ${currencySymbol}${availableBalance.toFixed(2)}. Authorize this sale?`,
@@ -2188,135 +2190,135 @@ export default function PaymentScreen() {
     const tableState = context?.tableId
       ? useTableStatusStore.getState().tableMap[context.tableId.toLowerCase()]
       : null;
-      // FOC discount: disabled, FOC is a normal paymode
-      const effectiveFocAmount = 0;
-      const effectiveDiscountAmount = discountAmount + payItemDiscount;
+    // FOC discount: disabled, FOC is a normal paymode
+    const effectiveFocAmount = 0;
+    const effectiveDiscountAmount = discountAmount + payItemDiscount;
 
-      const selectedMode = paymentMethods.find(x => x.payMode.toUpperCase().trim() === method.toUpperCase().trim());
-      const payModeId = selectedMode ? selectedMode.position || 1 : 1;
+    const selectedMode = paymentMethods.find(x => x.payMode.toUpperCase().trim() === method.toUpperCase().trim());
+    const payModeId = selectedMode ? selectedMode.position || 1 : 1;
 
-      const focMode = paymentMethods.find(x => x.payMode.toUpperCase().trim() === "FOC");
-      const focModeId = focMode ? focMode.position || 1 : 1;
+    const focMode = paymentMethods.find(x => x.payMode.toUpperCase().trim() === "FOC");
+    const focModeId = focMode ? focMode.position || 1 : 1;
 
-      let finalPayments = null;
-      let finalTotalAmount = total;
+    let finalPayments = null;
+    let finalTotalAmount = total;
 
-      if (payments && payments.length > 0) {
-        finalPayments = payments.map(p => ({
-          payModeId: p.payModeId,
-          payMode: (p as any).payMode || paymentMethods.find(x => x.position === p.payModeId)?.payMode || "CASH",
-          amount: p.amount,
-          referenceNo: p.referenceNo || ""
-        }));
-        finalTotalAmount = payments.reduce((sum, p) => sum + p.amount, 0);
+    if (payments && payments.length > 0) {
+      finalPayments = payments.map(p => ({
+        payModeId: p.payModeId,
+        payMode: (p as any).payMode || paymentMethods.find(x => x.position === p.payModeId)?.payMode || "CASH",
+        amount: p.amount,
+        referenceNo: p.referenceNo || ""
+      }));
+      finalTotalAmount = payments.reduce((sum, p) => sum + p.amount, 0);
+    } else {
+      if (method.trim().toUpperCase() === "FOC") {
+        const originalTaxableAmount = subtotal + serviceChargeAmt + currentTakeawayCharge;
+        const originalTax = originalTaxableAmount * gstRate;
+        const originalBillTotal = originalTaxableAmount + originalTax;
+
+        let roundedTotal = originalBillTotal;
+        if (roundType === "whole") roundedTotal = Math.round(originalBillTotal);
+        else if (roundType === "five") roundedTotal = Math.round(originalBillTotal * 20) / 20;
+
+        finalPayments = [{
+          payModeId: focModeId,
+          payMode: "FOC",
+          amount: roundedTotal,
+          referenceNo: ""
+        }];
+        finalTotalAmount = roundedTotal;
       } else {
-        if (method.trim().toUpperCase() === "FOC") {
-          const originalTaxableAmount = subtotal + serviceChargeAmt + currentTakeawayCharge;
-          const originalTax = originalTaxableAmount * gstRate;
-          const originalBillTotal = originalTaxableAmount + originalTax;
-          
-          let roundedTotal = originalBillTotal;
-          if (roundType === "whole") roundedTotal = Math.round(originalBillTotal);
-          else if (roundType === "five") roundedTotal = Math.round(originalBillTotal * 20) / 20;
-
-          finalPayments = [{
+        finalPayments = [];
+        if (totalFocAmount > 0) {
+          finalPayments.push({
             payModeId: focModeId,
             payMode: "FOC",
-            amount: roundedTotal,
+            amount: totalFocAmount,
             referenceNo: ""
-          }];
-          finalTotalAmount = roundedTotal;
-        } else {
-          finalPayments = [];
-          if (totalFocAmount > 0) {
-            finalPayments.push({
-              payModeId: focModeId,
-              payMode: "FOC",
-              amount: totalFocAmount,
-              referenceNo: ""
-            });
-          }
-          // Terminal integrations: payment was already called directly, mark as pre-processed
-          const _mNorm = method.trim().toUpperCase();
-          const _isYeahPayFinal =
-            _mNorm === "YEAHPAY PAYNOW" ||
-            _mNorm === "YEAHPAY CARD" ||
-            _mNorm === "YEAHPAY WECHAT PAY" ||
-            _mNorm === "YEAHPAY WECHAT" ||
-            _mNorm === "YEAHPAY ALIPAY";
-          const _isNetsFinal = _mNorm === "NETS CARD" || _mNorm === "NETSCARD" || _mNorm === "NETS FLASHPAY" || _mNorm === "NETSFLASHPAY" || _mNorm === "FLASHPAY" || _mNorm === "NETS QR" || _mNorm === "NETSQR" || _mNorm === "NETS CREDIT CARD" || _mNorm === "NETSCREDITCARD" || _mNorm === "NETSCREDIT";
-          finalPayments.push({
-            payModeId,
-            payMode: method,
-            amount: total,
-            referenceNo: "",
-            isTerminalAlreadyProcessed: _isYeahPayFinal || _isNetsFinal,
           });
-          finalTotalAmount = total + totalFocAmount;
         }
+        // Terminal integrations: payment was already called directly, mark as pre-processed
+        const _mNorm = method.trim().toUpperCase();
+        const _isYeahPayFinal =
+          _mNorm === "YEAHPAY PAYNOW" ||
+          _mNorm === "YEAHPAY CARD" ||
+          _mNorm === "YEAHPAY WECHAT PAY" ||
+          _mNorm === "YEAHPAY WECHAT" ||
+          _mNorm === "YEAHPAY ALIPAY";
+        const _isNetsFinal = _mNorm === "NETS CARD" || _mNorm === "NETSCARD" || _mNorm === "NETS FLASHPAY" || _mNorm === "NETSFLASHPAY" || _mNorm === "FLASHPAY" || _mNorm === "NETS QR" || _mNorm === "NETSQR" || _mNorm === "NETS CREDIT CARD" || _mNorm === "NETSCREDITCARD" || _mNorm === "NETSCREDIT";
+        finalPayments.push({
+          payModeId,
+          payMode: method,
+          amount: total,
+          referenceNo: "",
+          isTerminalAlreadyProcessed: _isYeahPayFinal || _isNetsFinal,
+        });
+        finalTotalAmount = total + totalFocAmount;
       }
+    }
 
-      const saleData = {
-        settlementId: checkoutSessionId,
-        orderId: displayOrderId || activeOrder?.orderId,
-        orderType:
-          context?.orderType === "DINE_IN"
-            ? "DINE-IN"
-            : context?.orderType || "DINE-IN",
-        tableNo:
-          context?.orderType === "TAKEAWAY"
-            ? context?.takeawayNo
-            : context?.tableNo,
-        section: context?.section,
-        items: finalItems.map((item: any) => {
-          const isItemFoc = item.isFoc || item.IsFoc || false;
-          return {
-            lineItemId: item.lineItemId,
-            dishId: item.dishId || item.DishId || item.id,
-            name: item.name,
-            songName: item.songName || item.SongName || "",
-            qty: item.qty,
-            price: item.price,
-            status: item.status,
-            discountAmount: isItemFoc ? item.price : (item.discountAmount ?? item.discount ?? null),
-            discountType: isItemFoc ? "FOC" : (item.discountType ?? null),
-            isDishReward: item.isDishReward || false,
-            rewardRuleId: item.rewardRuleId || null,
-            rewardDishId: item.rewardDishId || null,
-            modifiers: item.modifiers || null,
-            comboSelections: item.comboSelections || null,
-          };
-        }),
-        subTotal: subtotal,
-        taxAmount: displayedTax,
-        serviceCharge: displayedServiceCharge,
-        takeawayCharge: currentTakeawayCharge,
-        discountAmount: effectiveDiscountAmount,
-        discountType: effectiveFocAmount > 0 ? "fixed" : (discount?.type || "fixed"),
-        totalAmount: finalTotalAmount,
-        paymentMethod: finalPayments && finalPayments.length > 1 ? "SPLIT" : (finalPayments && finalPayments[0]?.payMode || method).trim(),
-        payments: finalPayments,
-        memberId: memberOverride?.MemberId || selectedMember?.MemberId || null,
-        roundOff: displayedRoundOff,
-        cashierId: user?.userId || user?.userName || user?.userCode || "owner",
-        tableId: context?.tableId,
-        serverId: context?.serverId,
-        serverName: context?.serverName,
-        isSplit: !!splitItems,
-        splitItems: splitItems,
-        discountId: effectiveFocAmount > 0 ? null : (discount?.discountId || null),
-        discountPercentage: effectiveFocAmount > 0 ? null : (discount?.type === "percentage" ? discount.value : null),
-        discountRemarks: effectiveFocAmount > 0 ? "FOC" : (discount?.label || null),
-        orderDiscountAmount: effectiveFocAmount > 0 ? effectiveFocAmount : discountAmount,
-        itemDiscountAmount: payItemDiscount,
-        customerName: loyaltyName || tableState?.customerName || null,
-        mobileNo: loyaltyPhone || null,
-        pax: tableState?.pax || null,
-        rewardMemberId: rewardMemberId || null,
-        cashPaid: paidNum,
-        tenderedAmount: paidNum,
-        changeAmount: change,
-      };
+    const saleData = {
+      settlementId: checkoutSessionId,
+      orderId: displayOrderId || activeOrder?.orderId,
+      orderType:
+        context?.orderType === "DINE_IN"
+          ? "DINE-IN"
+          : context?.orderType || "DINE-IN",
+      tableNo:
+        context?.orderType === "TAKEAWAY"
+          ? context?.takeawayNo
+          : context?.tableNo,
+      section: context?.section,
+      items: finalItems.map((item: any) => {
+        const isItemFoc = item.isFoc || item.IsFoc || false;
+        return {
+          lineItemId: item.lineItemId,
+          dishId: item.dishId || item.DishId || item.id,
+          name: item.name,
+          songName: item.songName || item.SongName || "",
+          qty: item.qty,
+          price: item.price,
+          status: item.status,
+          discountAmount: isItemFoc ? item.price : (item.discountAmount ?? item.discount ?? null),
+          discountType: isItemFoc ? "FOC" : (item.discountType ?? null),
+          isDishReward: item.isDishReward || false,
+          rewardRuleId: item.rewardRuleId || null,
+          rewardDishId: item.rewardDishId || null,
+          modifiers: item.modifiers || null,
+          comboSelections: item.comboSelections || null,
+        };
+      }),
+      subTotal: subtotal,
+      taxAmount: displayedTax,
+      serviceCharge: displayedServiceCharge,
+      takeawayCharge: currentTakeawayCharge,
+      discountAmount: effectiveDiscountAmount,
+      discountType: effectiveFocAmount > 0 ? "fixed" : (discount?.type || "fixed"),
+      totalAmount: finalTotalAmount,
+      paymentMethod: finalPayments && finalPayments.length > 1 ? "SPLIT" : (finalPayments && finalPayments[0]?.payMode || method).trim(),
+      payments: finalPayments,
+      memberId: memberOverride?.MemberId || selectedMember?.MemberId || null,
+      roundOff: displayedRoundOff,
+      cashierId: user?.userId || user?.userName || user?.userCode || "owner",
+      tableId: context?.tableId,
+      serverId: context?.serverId,
+      serverName: context?.serverName,
+      isSplit: !!splitItems,
+      splitItems: splitItems,
+      discountId: effectiveFocAmount > 0 ? null : (discount?.discountId || null),
+      discountPercentage: effectiveFocAmount > 0 ? null : (discount?.type === "percentage" ? discount.value : null),
+      discountRemarks: effectiveFocAmount > 0 ? "FOC" : (discount?.label || null),
+      orderDiscountAmount: effectiveFocAmount > 0 ? effectiveFocAmount : discountAmount,
+      itemDiscountAmount: payItemDiscount,
+      customerName: loyaltyName || tableState?.customerName || null,
+      mobileNo: loyaltyPhone || null,
+      pax: tableState?.pax || null,
+      rewardMemberId: rewardMemberId || null,
+      cashPaid: paidNum,
+      tenderedAmount: paidNum,
+      changeAmount: change,
+    };
 
     try {
       const response = await fetch(`${API_URL}/api/sales/save`, {
@@ -2374,7 +2376,7 @@ export default function PaymentScreen() {
         const splitSnapshot = splitItems;
         const orderIdSnapshot = displayOrderId;
         const isOrderClosedFromResponse = !!result.isOrderClosed;
-        
+
         setTimeout(() => {
           if (ctxSnapshot) {
             if (splitSnapshot) {
@@ -3476,12 +3478,12 @@ export default function PaymentScreen() {
                           const subtitle = isNetsQr
                             ? "Scan to Pay"
                             : isNetsCreditCard
-                            ? "Visa / Master / AMEX"
-                            : isNetsFlashPay
-                            ? "FlashPay / CEPAS"
-                            : isNetsCard
-                            ? "Tap / Insert / PIN"
-                            : null;
+                              ? "Visa / Master / AMEX"
+                              : isNetsFlashPay
+                                ? "FlashPay / CEPAS"
+                                : isNetsCard
+                                  ? "Tap / Insert / PIN"
+                                  : null;
 
                           return (
                             <TouchableOpacity
@@ -3648,81 +3650,81 @@ export default function PaymentScreen() {
                                   selectedMember.AvailableCredit !== undefined
                                     ? selectedMember.AvailableCredit
                                     : (selectedMember.CreditLimit || 0) -
-                                      (selectedMember.CurrentBalance || 0);
+                                    (selectedMember.CurrentBalance || 0);
                                 const isSelectedLimitExceeded = total > selectedAvailCredit;
                                 return (
-                                <View style={styles.creditCardStatsRow}>
-                                  <View style={styles.creditStatCol}>
-                                    <Text style={styles.creditStatLabel}>
-                                      Available Balance
-                                    </Text>
-                                    <Text
-                                      style={[
-                                        styles.creditStatValue,
-                                        {
-                                          color: isSelectedLimitExceeded
-                                            ? Theme.danger
-                                            : Theme.success,
-                                        },
-                                      ]}
-                                    >
-                                      {formatMoney(
-                                        currencySymbol,
-                                        selectedAvailCredit,
-                                      )}
-                                    </Text>
+                                  <View style={styles.creditCardStatsRow}>
+                                    <View style={styles.creditStatCol}>
+                                      <Text style={styles.creditStatLabel}>
+                                        Available Balance
+                                      </Text>
+                                      <Text
+                                        style={[
+                                          styles.creditStatValue,
+                                          {
+                                            color: isSelectedLimitExceeded
+                                              ? Theme.danger
+                                              : Theme.success,
+                                          },
+                                        ]}
+                                      >
+                                        {formatMoney(
+                                          currencySymbol,
+                                          selectedAvailCredit,
+                                        )}
+                                      </Text>
+                                    </View>
+                                    <View style={styles.creditStatCol}>
+                                      <Text style={styles.creditStatLabel}>
+                                        Prepaid Amount
+                                      </Text>
+                                      <Text style={styles.creditStatValue}>
+                                        {formatMoney(
+                                          currencySymbol,
+                                          selectedMember.CreditLimit || 0,
+                                        )}
+                                      </Text>
+                                    </View>
+                                    <View style={styles.creditStatCol}>
+                                      <Text style={styles.creditStatLabel}>
+                                        Consumed
+                                      </Text>
+                                      <Text style={styles.creditStatValue}>
+                                        {formatMoney(
+                                          currencySymbol,
+                                          selectedMember.CurrentBalance || 0,
+                                        )}
+                                      </Text>
+                                    </View>
                                   </View>
-                                  <View style={styles.creditStatCol}>
-                                    <Text style={styles.creditStatLabel}>
-                                      Prepaid Amount
-                                    </Text>
-                                    <Text style={styles.creditStatValue}>
-                                      {formatMoney(
-                                        currencySymbol,
-                                        selectedMember.CreditLimit || 0,
-                                      )}
-                                    </Text>
-                                  </View>
-                                  <View style={styles.creditStatCol}>
-                                    <Text style={styles.creditStatLabel}>
-                                      Consumed
-                                    </Text>
-                                    <Text style={styles.creditStatValue}>
-                                      {formatMoney(
-                                        currencySymbol,
-                                        selectedMember.CurrentBalance || 0,
-                                      )}
-                                    </Text>
-                                  </View>
-                                </View>
-                              );
-                            })()}
+                                );
+                              })()}
 
-                            {(() => {
-                              const selectedAvailCredit =
-                                selectedMember.AvailableCredit !== undefined
-                                  ? selectedMember.AvailableCredit
-                                  : (selectedMember.CreditLimit || 0) -
+                              {(() => {
+                                const selectedAvailCredit =
+                                  selectedMember.AvailableCredit !== undefined
+                                    ? selectedMember.AvailableCredit
+                                    : (selectedMember.CreditLimit || 0) -
                                     (selectedMember.CurrentBalance || 0);
-                              const isSelectedLimitExceeded = total > selectedAvailCredit;
-                              return isSelectedLimitExceeded ? (
-                                <View style={styles.limitExceededBanner}>
-                                  <Ionicons
-                                    name="alert-circle"
-                                    size={16}
-                                    color={Theme.danger}
-                                  />
-                                  <Text style={styles.limitExceededText}>
-                                    Transaction exceeds Prepaid Amount by{" "}
-                                    {formatMoney(
-                                      currencySymbol,
-                                      total - selectedAvailCredit,
-                                    )}
-                                  </Text>
-                                </View>
-                              ) : null;
-                            })()}
-                          </View>
+                                const isSelectedLimitExceeded = total > selectedAvailCredit;
+                                return isSelectedLimitExceeded ? (
+                                  <View style={styles.limitExceededBanner}>
+                                    <Ionicons
+                                      name="alert-circle"
+                                      size={16}
+                                      color={Theme.danger}
+                                    />
+                                    <Text style={styles.limitExceededText}>
+                                      Transaction exceeds Prepaid Amount by{" "}
+                                      {formatMoney(
+                                        currencySymbol,
+                                        total - selectedAvailCredit,
+                                      )}
+                                    </Text>
+                                  </View>
+                                ) : null;
+                              })()}
+                            </View>
                           ) : (
                             <TouchableOpacity
                               style={styles.selectCreditPrompt}
@@ -4856,7 +4858,7 @@ export default function PaymentScreen() {
                               item.AvailableCredit !== undefined
                                 ? item.AvailableCredit
                                 : (item.CreditLimit || 0) -
-                                  (item.CurrentBalance || 0);
+                                (item.CurrentBalance || 0);
                             const isLimitExceeded = total > remainingCredit;
                             return (
                               <TouchableOpacity
@@ -4919,7 +4921,7 @@ export default function PaymentScreen() {
                                       currencySymbol,
                                       item.CreditLimit || 0,
                                     )}{" "}
-                                     | Consumed:{" "}
+                                    | Consumed:{" "}
                                     {formatMoney(
                                       currencySymbol,
                                       item.CurrentBalance || 0,

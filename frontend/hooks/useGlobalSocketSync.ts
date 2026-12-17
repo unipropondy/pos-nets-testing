@@ -306,7 +306,8 @@ export function useGlobalSocketSync() {
     };
 
     // --- 4. CART UPDATED ---
-    const handleCartUpdated = (data: { tableId: string; source?: string }) => {
+    const handleCartUpdated = (data: { tableId: string; source?: string; originSocketId?: string }) => {
+      if (data?.originSocketId && data.originSocketId === socket.id) return;
       const cleanTarget = String(data.tableId || "").replace(/^\{|\}$/g, "").trim().toLowerCase();
       if (__DEV__) {
         console.log("🛒 [Socket-Global] Cart updated (DB Sync) for Table:", cleanTarget);

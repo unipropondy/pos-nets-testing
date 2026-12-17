@@ -402,6 +402,9 @@ global.fetch = async function (input: RequestInfo | URL, init?: RequestInit): Pr
       try {
         const response = await originalFetch(input, options);
         clearTimeout(timeoutId);
+        if (callerSignal && onCallerAbort) {
+          callerSignal.removeEventListener('abort', onCallerAbort);
+        }
 
         if (response.status === 502 || response.status === 503 || response.status === 504) {
           lastError = new Error(`Server returned transient status ${response.status}`);

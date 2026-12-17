@@ -75,6 +75,10 @@ export default function LoginScreen() {
           const roleName = (user.roleName || "").trim().toUpperCase();
           const isWaiter = userRole === "WAITER" || roleName.includes("WAITER");
 
+          if (userRole === "KIOSK" || roleName === "KIOSK") {
+            router.replace("/kiosk" as any);
+            return;
+          }
           if (user.userGroupId === "DFCF23EE-F6F4-4885-8D26-0056C657595F") {
             router.replace("/sales-report");
           } else if (userName === "KDS" || userRole === "KDS") {
@@ -218,6 +222,10 @@ export default function LoginScreen() {
         const roleName = (data.user.roleName || "").trim().toUpperCase();
         const isWaiter = role === "WAITER" || roleName.includes("WAITER");
 
+        if (role === "KIOSK" || roleName === "KIOSK") {
+          router.replace("/kiosk" as any);
+          return;
+        }
         if (data.user.userGroupId === "DFCF23EE-F6F4-4885-8D26-0056C657595F") {
           router.replace("/sales-report");
         } else if (role === "KDS") {

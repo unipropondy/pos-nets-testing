@@ -76,31 +76,35 @@ export const useMenuStore = create<MenuState>((set, get) => ({
         }
       });
 
-      // 3. ⚡ Pre-fetch groups for all kitchens in parallel so category switching is 100% instant
-      const groupPromises = kitchensData.map(async (k: any) => {
-        try {
-          const res = await fetch(`${API_URL}/api/menu/dishgroups/${k.CategoryId}`);
-          const gData = await res.json();
-          const rawGroups = Array.isArray(gData) ? gData : [];
-          const groups = Array.from(
-            new Map(rawGroups.map((g: any) => [g.DishGroupId || g.id, g])).values()
-          );
-          return { kitchenId: String(k.CategoryId), groups };
-        } catch {
-          return { kitchenId: String(k.CategoryId), groups: [] };
-        }
-      });
-      const groupResults = await Promise.all(groupPromises);
+      // 3. ⚡ Pre-fetch groups for all kitchens in a single bulk request
       const preIndexedGroups: Record<string, any[]> = {};
-      groupResults.forEach(item => {
-        preIndexedGroups[item.kitchenId] = item.groups;
-        item.groups.forEach((g: any) => {
-          const gId = String(g.DishGroupId || g.id || "");
-          if (gId && !preIndexedDishesByGroup[gId]) {
-            preIndexedDishesByGroup[gId] = [];
-          }
-        });
-      });
+      const kitchenIds = kitchensData.map((k: any) => String(k.CategoryId)).filter(Boolean);
+      if (kitchenIds.length > 0) {
+        try {
+          const bulkRes = await fetch(
+            `${API_URL}/api/menu/dishgroups/by-kitchens?ids=${encodeURIComponent(kitchenIds.join(","))}`
+          );
+          const bulkData = await bulkRes.json();
+          const map = bulkData?.groupsByKitchen || {};
+          kitchenIds.forEach((kId: string) => {
+            const rawGroups = Array.isArray(map[kId]) ? map[kId] : [];
+            const groups = Array.from(
+              new Map(rawGroups.map((g: any) => [g.DishGroupId || g.id, g])).values()
+            );
+            preIndexedGroups[kId] = groups;
+            groups.forEach((g: any) => {
+              const gId = String(g.DishGroupId || g.id || "");
+              if (gId && !preIndexedDishesByGroup[gId]) {
+                preIndexedDishesByGroup[gId] = [];
+              }
+            });
+          });
+        } catch {
+          kitchenIds.forEach((kId: string) => {
+            preIndexedGroups[kId] = [];
+          });
+        }
+      }
 
       set({ 
         kitchens: kitchensData, 

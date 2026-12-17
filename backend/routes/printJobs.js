@@ -2,23 +2,61 @@ const express = require('express');
 const router = express.Router();
 const { getPool, sql } = require('../config/db');
 
+function getBridgeTokenMap() {
+  const raw = process.env.BRIDGE_TOKENS_JSON;
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.keys(parsed).length > 0) {
+      return parsed;
+    }
+  } catch (_) {}
+  return null;
+}
+
+function hasMappedBridgeTokens() {
+  return getBridgeTokenMap() !== null;
+}
+
+function verifyBridgeCredentials(token, requestedStoreId) {
+  if (!token) {
+    return { ok: false, status: 401, error: "Unauthorized: Invalid Bridge Token" };
+  }
+  const tokenMap = getBridgeTokenMap();
+  if (tokenMap) {
+    const matchedEntry = Object.entries(tokenMap).find(([, mappedToken]) => mappedToken && mappedToken === token);
+    if (!matchedEntry) {
+      return { ok: false, status: 401, error: "Unauthorized: Invalid Bridge Token" };
+    }
+    const [authorizedStoreId] = matchedEntry;
+    if (requestedStoreId && String(requestedStoreId) !== String(authorizedStoreId)) {
+      return { ok: false, status: 403, error: "Forbidden: Store ID mismatch" };
+    }
+    return { ok: true, storeId: authorizedStoreId, isLegacy: false };
+  }
+
+  const expectedToken = process.env.BRIDGE_TOKEN || "unipro-pos-bridge-token-2026";
+  if (token !== expectedToken) {
+    return { ok: false, status: 401, error: "Unauthorized: Invalid Bridge Token" };
+  }
+  if (!requestedStoreId) {
+    return { ok: false, status: 400, error: "Bad Request: Missing Store ID" };
+  }
+  return { ok: true, storeId: String(requestedStoreId), isLegacy: true };
+}
+
 // Middleware to authenticate the print bridge requests
 const authenticateBridge = async (req, res, next) => {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
   const storeId = req.headers['x-store-id'] || req.query.storeId || req.body.storeId;
 
-  const expectedToken = process.env.BRIDGE_TOKEN || 'unipro-pos-bridge-token-2026';
-
-  if (!token || token !== expectedToken) {
-    return res.status(401).json({ success: false, error: 'Unauthorized: Invalid Bridge Token' });
+  const check = verifyBridgeCredentials(token, storeId);
+  if (!check.ok) {
+    return res.status(check.status).json({ success: false, error: check.error });
   }
 
-  if (!storeId) {
-    return res.status(400).json({ success: false, error: 'Bad Request: Missing Store ID' });
-  }
-
-  req.storeId = storeId;
+  req.storeId = check.storeId;
   next();
 };
 
@@ -59,17 +97,26 @@ router.get('/bridge-status', async (req, res) => {
   }
 });
 
+// Debounce DB heartbeat writes to avoid contending on CompanySettings row '1' on every poll
+let lastDbHeartbeatPersist = 0;
+const BRIDGE_HEARTBEAT_DB_INTERVAL_MS = 15000;
+
 // 2. GET /api/print-jobs/pending - Fetch pending jobs for the store
 router.get('/pending', authenticateBridge, async (req, res) => {
-  lastBridgeActivity = Date.now();
+  const now = Date.now();
+  lastBridgeActivity = now;
   lastBridgeIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
   const pool = getPool();
 
-  // Persist heartbeat in DB to support multi-instance servers/restarts
-  try {
-    await pool.request().query("UPDATE CompanySettings SET LastBridgeHeartbeat = GETDATE() WHERE Id = '1'");
-  } catch (dbErr) {
-    console.error('Failed to save bridge heartbeat in database:', dbErr.message);
+  // Persist heartbeat in DB at most once every 15s
+  if (now - lastDbHeartbeatPersist >= BRIDGE_HEARTBEAT_DB_INTERVAL_MS) {
+    lastDbHeartbeatPersist = now;
+    try {
+      await pool.request().query("UPDATE CompanySettings SET LastBridgeHeartbeat = GETDATE() WHERE Id = '1'");
+    } catch (dbErr) {
+      lastDbHeartbeatPersist = 0;
+      console.error('Failed to save bridge heartbeat in database:', dbErr.message);
+    }
   }
 
   const transaction = new sql.Transaction(pool);
@@ -391,5 +438,7 @@ router.get('/status/:jobId', async (req, res) => {
   }
 });
 
+router.verifyBridgeCredentials = verifyBridgeCredentials;
+router.hasMappedBridgeTokens = hasMappedBridgeTokens;
 module.exports = router;
 

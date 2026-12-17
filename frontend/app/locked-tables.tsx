@@ -33,10 +33,14 @@ type TableType = {
   isLocked?: boolean;
   diningSection?: number;
   status: number;
+  isYeahPayPaid?: boolean | number;
 };
 
-const getStatusUI = (status: number) => {
+const getStatusUI = (status: number, isYeahPayPaid?: boolean | number) => {
   const s = Number(status);
+  if (s === 1 && Number(isYeahPayPaid) === 1) {
+    return { text: "PAID", color: "#0ea5e9", lightBg: "#F0F9FF" };
+  }
   switch (s) {
     case 1: return { text: "DINING", color: "#22c55e", lightBg: "#F0FDF4" };
     case 2: return { text: "CHECKOUT", color: "#F59E0B", lightBg: "#FFFBEB" };
@@ -135,6 +139,7 @@ export default function LockedTablesScreen() {
               tableNumber: tNum,
               diningSection: Number(table.DiningSection) || 1,
               status,
+              isYeahPayPaid: Number(table.isYeahPayPaid) === 1,
               isLocked,
               lockedByName: table.lockedByName,
             };
@@ -336,7 +341,7 @@ export default function LockedTablesScreen() {
     const status = tableStatusData
       ? (tableStatusData.status === 'SENT' ? 1 : tableStatusData.status === 'BILL_REQUESTED' ? 2 : tableStatusData.status === 'HOLD' ? 3 : tableStatusData.status === 'LOCKED' ? 5 : 0)
       : Number(item.status);
-    const ui = getStatusUI(status);
+    const ui = getStatusUI(status, item.isYeahPayPaid);
     
     const iconSize = Math.max(22, itemSize * 0.18);
     const numberSize = Math.max(18, itemSize * 0.22);

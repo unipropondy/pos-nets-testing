@@ -30,7 +30,8 @@ const MASTER_DATA_TABLES = [
   "TerminalMaster",
   "SettingsMaster",
   "AppSettings",
-  "DateEntry"
+  "DateEntry",
+  "PromotionMaster"
 ];
 
 // Step 1: Ensure Local Database exists (creates DB on local SQL Server if missing)
@@ -68,7 +69,7 @@ async function ensureLocalDatabaseExists() {
   try {
     console.log(`🔍 [Auto-Provision] Checking if database '${targetDbName}' exists on Local SQL Server (${serverHost}:${port})...`);
     masterPool = await new sql.ConnectionPool(masterConfig).connect();
-    
+
     const checkDbResult = await masterPool.request()
       .input("DbName", sql.NVarChar, targetDbName)
       .query(`SELECT database_id FROM sys.databases WHERE name = @DbName`);
@@ -84,7 +85,7 @@ async function ensureLocalDatabaseExists() {
     console.warn(`⚠️ [Auto-Provision] Database creation check on master failed:`, err.message);
   } finally {
     if (masterPool) {
-      try { await masterPool.close(); } catch (_) {}
+      try { await masterPool.close(); } catch (_) { }
     }
   }
 }
@@ -192,7 +193,7 @@ async function replicateTableSchema(remotePool, localPool, tableName) {
     if (checkLocalTable.recordset.length === 0) {
       // Table does not exist in Local DB -> Generate CREATE TABLE statement
       console.log(`🛠️ [Auto-Provision] Creating table [${tableName}] in Local DB...`);
-      
+
       let pkCols = [];
       let pkClause = "";
       try {
@@ -210,7 +211,7 @@ async function replicateTableSchema(remotePool, localPool, tableName) {
           pkCols = pkRes.recordset.map(r => r.COLUMN_NAME);
           pkClause = `,\n  PRIMARY KEY (${pkCols.map(c => `[${c}]`).join(", ")})`;
         }
-      } catch (_) {}
+      } catch (_) { }
 
       const buildColDefs = (includeDefaults = true) => remoteCols.map(col => {
         let typeStr = col.DATA_TYPE.toUpperCase();
@@ -279,7 +280,7 @@ async function replicateTableSchema(remotePool, localPool, tableName) {
           }
 
           const addColSql = `ALTER TABLE [dbo].[${tableName}] ADD [${col.COLUMN_NAME}] ${typeStr} NULL;`;
-          await localPool.request().query(addColSql).catch(() => {});
+          await localPool.request().query(addColSql).catch(() => { });
         }
       }
 
@@ -293,7 +294,7 @@ async function replicateTableSchema(remotePool, localPool, tableName) {
           BEGIN
             ALTER TABLE [dbo].[UserMaster] ALTER COLUMN [UserPassword] NVARCHAR(255) NULL;
           END
-        `).catch(() => {});
+        `).catch(() => { });
       }
     }
   } catch (err) {
@@ -368,7 +369,7 @@ async function getPrimaryKeyColumns(pool, tableName, fallbackPk) {
     if (res.recordset.length > 0) {
       return res.recordset.map(r => r.COLUMN_NAME);
     }
-  } catch (_) {}
+  } catch (_) { }
   if (Array.isArray(fallbackPk)) return fallbackPk;
   return fallbackPk ? [fallbackPk] : [];
 }
@@ -489,9 +490,9 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
         const lRow = lRowRes.recordset[0];
         if (!lRow) continue;
 
-        const keys = Object.keys(lRow).filter(k => 
-          lRow[k] !== null && 
-          !readOnlyCols.has(k.toLowerCase()) && 
+        const keys = Object.keys(lRow).filter(k =>
+          lRow[k] !== null &&
+          !readOnlyCols.has(k.toLowerCase()) &&
           !isProtectedColumn(k) &&
           rCols.has(k.toLowerCase())
         );
@@ -533,9 +534,18 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
       const rRow = rRowRes.recordset[0];
       if (!rRow) continue;
 
-      const keys = Object.keys(rRow).filter(k => 
-        rRow[k] !== null && 
-        !readOnlyCols.has(k.toLowerCase()) && 
+      if (tableName === "DishMaster" && (rRow.DishName === null || rRow.DishName === undefined)) {
+        const dishFallback = rRow.Description || rRow.DishCode || null;
+        if (dishFallback !== null) rRow.DishName = dishFallback;
+      }
+      if (tableName === "Paymode" && (rRow.PaymodeName === null || rRow.PaymodeName === undefined)) {
+        const pmFallback = rRow.PayMode || rRow.Description || null;
+        if (pmFallback !== null) rRow.PaymodeName = pmFallback;
+      }
+
+      const keys = Object.keys(rRow).filter(k =>
+        rRow[k] !== null &&
+        !readOnlyCols.has(k.toLowerCase()) &&
         !isProtectedColumn(k) &&
         lCols.has(k.toLowerCase())
       );
@@ -549,6 +559,7 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
       }).join(", ");
 
       const insertWhere = pkCols.map((pk, idx) => `[${pk}] = @lpk_${idx}`).join(" AND ");
+      const pkSummary = pkCols.map((pk) => `${pk}=${getRowVal(targetPkRow, pk)}`).join(",");
       pkCols.forEach((pk, idx) => req.input(`lpk_${idx}`, getRowVal(targetPkRow, pk)));
 
       const identOn = lHasIdent ? `SET IDENTITY_INSERT [dbo].[${tableName}] ON;` : '';
@@ -562,8 +573,12 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
         END;
         ${identOff}
       `;
-      await req.query(sqlQuery).catch((err) => console.warn(`⚠️ [Auto-Provision] Remote->Local ${tableName} pull warning:`, err.message));
-      pulled++;
+      let insertOk = true;
+      await req.query(sqlQuery).catch((err) => {
+        insertOk = false;
+        console.warn(`⚠️ [Auto-Provision] Remote->Local ${tableName} INSERT FAILED | PK=(${pkSummary}) | Error=${err.message}`);
+      });
+      if (insertOk) pulled++;
     }
 
     // 3. UPDATES & DETERMINISTIC CONFLICT RESOLUTION
@@ -591,10 +606,10 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
           const rFull = (await rFetch.query(`SELECT TOP 1 * FROM [dbo].[${tableName}] WHERE ${reqWhere}`).catch(() => ({ recordset: [] }))).recordset[0];
 
           if (lFull && rFull) {
-            const compareCols = Object.keys(lFull).filter(k => 
-              !readOnlyCols.has(k.toLowerCase()) && 
+            const compareCols = Object.keys(lFull).filter(k =>
+              !readOnlyCols.has(k.toLowerCase()) &&
               !isProtectedColumn(k) &&
-              rCols.has(k.toLowerCase()) && 
+              rCols.has(k.toLowerCase()) &&
               lCols.has(k.toLowerCase()) &&
               !pkCols.some(pk => pk.toLowerCase() === k.toLowerCase())
             );
@@ -637,7 +652,7 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
                   IF OBJECT_ID('SyncConflictLog', 'U') IS NOT NULL
                   INSERT INTO SyncConflictLog (TableName, RecordKey, LocalTime, RemoteTime, WinningSource, Resolution)
                   VALUES (@tbl, @key, @lTime, @rTime, @winner, @res)
-                `).catch(() => {});
+                `).catch(() => { });
             } else if (winner === 'LOCAL' && allowPush) {
               const uReq = remotePool.request();
               const updateAssignments = compareCols.map((k, idx) => {
@@ -646,7 +661,7 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
               }).join(", ");
               pkCols.forEach((pk, idx) => uReq.input(`up_pk_${idx}`, getRowVal(lRowSummary, pk)));
               const uWhere = pkCols.map((pk, idx) => `[${pk}] = @up_pk_${idx}`).join(" AND ");
-              await uReq.query(`UPDATE [dbo].[${tableName}] SET ${updateAssignments} WHERE ${uWhere}`).catch(() => {});
+              await uReq.query(`UPDATE [dbo].[${tableName}] SET ${updateAssignments} WHERE ${uWhere}`).catch(() => { });
               updatedRemote++;
 
               localPool.request()
@@ -660,7 +675,7 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
                   IF OBJECT_ID('SyncConflictLog', 'U') IS NOT NULL
                   INSERT INTO SyncConflictLog (TableName, RecordKey, LocalTime, RemoteTime, WinningSource, Resolution)
                   VALUES (@tbl, @key, @lTime, @rTime, @winner, @res)
-                `).catch(() => {});
+                `).catch(() => { });
             }
           }
           continue;
@@ -675,11 +690,11 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
           const rRowRes = await fetchReq.query(`SELECT TOP 1 * FROM [dbo].[${tableName}] WHERE ${reqWhere}`).catch(() => ({ recordset: [] }));
           const rRow = rRowRes.recordset[0];
           if (rRow) {
-            const keys = Object.keys(rRow).filter(k => 
-              rRow[k] !== null && 
-              !readOnlyCols.has(k.toLowerCase()) && 
+            const keys = Object.keys(rRow).filter(k =>
+              rRow[k] !== null &&
+              !readOnlyCols.has(k.toLowerCase()) &&
               !isProtectedColumn(k) &&
-              lCols.has(k.toLowerCase()) && 
+              lCols.has(k.toLowerCase()) &&
               !pkCols.some(pk => pk.toLowerCase() === k.toLowerCase())
             );
             if (keys.length > 0) {
@@ -690,7 +705,7 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
               }).join(", ");
               pkCols.forEach((pk, idx) => uReq.input(`up_pk_${idx}`, getRowVal(rRowSummary, pk)));
               const uWhere = pkCols.map((pk, idx) => `[${pk}] = @up_pk_${idx}`).join(" AND ");
-              await uReq.query(`UPDATE [dbo].[${tableName}] SET ${updateAssignments} WHERE ${uWhere}`).catch(() => {});
+              await uReq.query(`UPDATE [dbo].[${tableName}] SET ${updateAssignments} WHERE ${uWhere}`).catch(() => { });
               updatedLocal++;
 
               // Record conflict diagnosis
@@ -705,7 +720,7 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
                   IF OBJECT_ID('SyncConflictLog', 'U') IS NOT NULL
                   INSERT INTO SyncConflictLog (TableName, RecordKey, LocalTime, RemoteTime, WinningSource, Resolution)
                   VALUES (@tbl, @key, @lTime, @rTime, @winner, @res)
-                `).catch(() => {});
+                `).catch(() => { });
             }
           }
         } else if (lTime > rTime && allowPush) {
@@ -716,11 +731,11 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
           const lRowRes = await fetchReq.query(`SELECT TOP 1 * FROM [dbo].[${tableName}] WHERE ${reqWhere}`).catch(() => ({ recordset: [] }));
           const lRow = lRowRes.recordset[0];
           if (lRow) {
-            const keys = Object.keys(lRow).filter(k => 
-              lRow[k] !== null && 
-              !readOnlyCols.has(k.toLowerCase()) && 
+            const keys = Object.keys(lRow).filter(k =>
+              lRow[k] !== null &&
+              !readOnlyCols.has(k.toLowerCase()) &&
               !isProtectedColumn(k) &&
-              rCols.has(k.toLowerCase()) && 
+              rCols.has(k.toLowerCase()) &&
               !pkCols.some(pk => pk.toLowerCase() === k.toLowerCase())
             );
             if (keys.length > 0) {
@@ -731,7 +746,7 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
               }).join(", ");
               pkCols.forEach((pk, idx) => uReq.input(`up_pk_${idx}`, getRowVal(lRowSummary, pk)));
               const uWhere = pkCols.map((pk, idx) => `[${pk}] = @up_pk_${idx}`).join(" AND ");
-              await uReq.query(`UPDATE [dbo].[${tableName}] SET ${updateAssignments} WHERE ${uWhere}`).catch(() => {});
+              await uReq.query(`UPDATE [dbo].[${tableName}] SET ${updateAssignments} WHERE ${uWhere}`).catch(() => { });
               updatedRemote++;
 
               // Record conflict diagnosis
@@ -746,9 +761,71 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
                   IF OBJECT_ID('SyncConflictLog', 'U') IS NOT NULL
                   INSERT INTO SyncConflictLog (TableName, RecordKey, LocalTime, RemoteTime, WinningSource, Resolution)
                   VALUES (@tbl, @key, @lTime, @rTime, @winner, @res)
-                `).catch(() => {});
+                `).catch(() => { });
             }
           }
+        }
+      }
+    } else if (syncMode === 'pullOnly' && !modCol) {
+      // Fallback for pullOnly tables without a modification timestamp (e.g. PromotionMaster, ImageList):
+      // Compare actual Remote vs Local column values (including varbinary(max) and NULLs) and update Local on divergence.
+      const valuesDiffer = (a, b) => {
+        const aNull = a === null || a === undefined;
+        const bNull = b === null || b === undefined;
+        if (aNull && bNull) return false;
+        if (aNull !== bNull) return true;
+        if (Buffer.isBuffer(a) || Buffer.isBuffer(b)) {
+          if (!Buffer.isBuffer(a) || !Buffer.isBuffer(b)) return true;
+          return Buffer.compare(a, b) !== 0;
+        }
+        if (a instanceof Date || b instanceof Date) {
+          return new Date(a).getTime() !== new Date(b).getTime();
+        }
+        return String(a) !== String(b);
+      };
+
+      for (const [key, lRowSummary] of lPkMap.entries()) {
+        const rRowSummary = rPkMap.get(key);
+        if (!rRowSummary) continue;
+
+        const reqWhere = pkCols.map((pk, idx) => `[${pk}] = @cpk_${idx}`).join(" AND ");
+        const lFetch = localPool.request();
+        const rFetch = remotePool.request();
+        pkCols.forEach((pk, idx) => {
+          lFetch.input(`cpk_${idx}`, getRowVal(lRowSummary, pk));
+          rFetch.input(`cpk_${idx}`, getRowVal(rRowSummary, pk));
+        });
+
+        const lFull = (await lFetch.query(`SELECT TOP 1 * FROM [dbo].[${tableName}] WHERE ${reqWhere}`).catch(() => ({ recordset: [] }))).recordset[0];
+        const rFull = (await rFetch.query(`SELECT TOP 1 * FROM [dbo].[${tableName}] WHERE ${reqWhere}`).catch(() => ({ recordset: [] }))).recordset[0];
+        if (!lFull || !rFull) continue;
+
+        const compareCols = Object.keys(rFull).filter(k =>
+          !readOnlyCols.has(k.toLowerCase()) &&
+          !isProtectedColumn(k) &&
+          rCols.has(k.toLowerCase()) &&
+          lCols.has(k.toLowerCase()) &&
+          !pkCols.some(pk => pk.toLowerCase() === k.toLowerCase())
+        );
+        if (compareCols.length === 0) continue;
+
+        const hasDivergence = compareCols.some(k => valuesDiffer(lFull[k], rFull[k]));
+        if (!hasDivergence) continue;
+
+        const uReq = localPool.request();
+        const updateAssignments = compareCols.map((k, idx) => {
+          uReq.input(`up_${idx}`, rFull[k]);
+          return `[${k}] = @up_${idx}`;
+        }).join(", ");
+        pkCols.forEach((pk, idx) => uReq.input(`up_pk_${idx}`, getRowVal(rRowSummary, pk)));
+        const uWhere = pkCols.map((pk, idx) => `[${pk}] = @up_pk_${idx}`).join(" AND ");
+
+        const upRes = await uReq.query(`UPDATE [dbo].[${tableName}] SET ${updateAssignments} WHERE ${uWhere}`).catch((uErr) => {
+          console.warn(`⚠️ [Auto-Provision] ${tableName} pullOnly value-diff update failed:`, uErr.message);
+          return { rowsAffected: [0] };
+        });
+        if (upRes.rowsAffected && upRes.rowsAffected[0] > 0) {
+          updatedLocal++;
         }
       }
     }
@@ -759,7 +836,7 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
     // 2. If referenced, NEVER hard delete: soft-deactivate (IsActive = 0) to preserve history while disabling menu selection.
     // 3. If unreferenced, hard delete safely.
     let deletedLocal = 0;
-    if (syncMode === 'pullOnly' && missingOnRemote.length > 0) {
+    if (syncMode === 'pullOnly' && missingOnRemote.length > 0 && tableName !== 'Paymode') {
       for (const delPkRow of missingOnRemote) {
         try {
           const lowerTbl = String(tableName).toLowerCase();
@@ -789,12 +866,12 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
           if (isReferenced) {
             // Preserve historical reporting integrity and make it unavailable for new orders
             if (lCols.has("isactive")) {
-              await localPool.request().query(`UPDATE [dbo].[${tableName}] SET IsActive = 0 WHERE ${delWhere}`).catch(() => {});
+              await localPool.request().query(`UPDATE [dbo].[${tableName}] SET IsActive = 0 WHERE ${delWhere}`).catch(() => { });
             }
           } else {
             const delRes = await delReq.query(`DELETE FROM [dbo].[${tableName}] WHERE ${delWhere}`).catch(async (fkErr) => {
               if (lCols.has("isactive")) {
-                await localPool.request().query(`UPDATE [dbo].[${tableName}] SET IsActive = 0 WHERE ${delWhere}`).catch(() => {});
+                await localPool.request().query(`UPDATE [dbo].[${tableName}] SET IsActive = 0 WHERE ${delWhere}`).catch(() => { });
               }
               return { rowsAffected: [0] };
             });
@@ -802,7 +879,7 @@ async function syncTable2Way(remotePool, localPool, tableName, fallbackPk, maxDe
               deletedLocal += delRes.rowsAffected[0];
             }
           }
-        } catch (_) {}
+        } catch (_) { }
       }
     }
 
@@ -884,6 +961,7 @@ const CATEGORY_A_PULL_ONLY_TABLES = [
   { name: 'Paymode', pk: 'PayMode' },
   { name: 'ParentDishComboGroupMapping', pk: ['ParentDishId', 'ComboGroupId'] },
   { name: 'ImageList', pk: 'Imageid' },
+  { name: 'PromotionMaster', pk: 'PromotionId' },
   { name: 'UserGroupMaster', pk: 'UserGroupId' },
   { name: 'UserMaster', pk: 'UserId' },
   { name: 'UserPermission', pk: ['UserGroupCode', 'FormCode'] }
@@ -961,7 +1039,7 @@ async function syncMasterCatalog2Way(remotePool, localPool) {
         if (menuRoute && typeof menuRoute.clearMenuCache === "function") {
           menuRoute.clearMenuCache();
         }
-      } catch (_) {}
+      } catch (_) { }
     }
   } finally {
     isMasterCatalogSyncing = false;
@@ -979,7 +1057,7 @@ async function hydrateTableFast(remotePool, localPool, tableName) {
     try {
       const lCountRes = await localPool.request().query(`SELECT COUNT(*) as cnt FROM [dbo].[${tableName}]`);
       lCount = lCountRes.recordset[0].cnt;
-    } catch (_) {}
+    } catch (_) { }
 
     if (lCount >= rCount) {
       return { tableName, synced: 0 };
@@ -1029,8 +1107,23 @@ async function hydrateTableFast(remotePool, localPool, tableName) {
     const lColsRes = await localPool.request().query(`SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = '${tableName}'`);
     const validLocalCols = new Set(lColsRes.recordset.map(r => r.COLUMN_NAME.toLowerCase()));
 
+    const lowerTblName = String(tableName).toLowerCase();
+    if (lowerTblName === 'paymode' && validLocalCols.has('paymodename')) {
+      records.forEach(r => {
+        if (r.PaymodeName === null || r.PaymodeName === undefined) {
+          r.PaymodeName = r.PayMode || r.Description || '';
+        }
+      });
+    } else if (lowerTblName === 'dishmaster' && validLocalCols.has('dishname')) {
+      records.forEach(r => {
+        if (r.DishName === null || r.DishName === undefined) {
+          r.DishName = r.Description || r.DishCode || '';
+        }
+      });
+    }
+
     const firstRow = records[0];
-    const isUserMaster = String(tableName).toLowerCase() === 'usermaster';
+    const isUserMaster = lowerTblName === 'usermaster';
     const insertCols = Object.keys(firstRow).filter(k => {
       const lower = k.toLowerCase();
       if (isUserMaster && (lower === 'isloggedin' || lower === 'lastheartbeat' || lower === 'activesessionid')) {
@@ -1096,7 +1189,7 @@ async function hydrateTableFast(remotePool, localPool, tableName) {
               ${identOff}
             `);
             inserted++;
-          } catch (_) {}
+          } catch (_) { }
         }
       }
     }
@@ -1136,7 +1229,7 @@ async function hydratePostalCodeTable(remotePool, localPool) {
         req.input(`p_${idx}_4`, r.BuildingName);
         return `(@p_${idx}_0, @p_${idx}_1, @p_${idx}_2, @p_${idx}_3, @p_${idx}_4)`;
       });
-      await req.query(`INSERT INTO Mas_PostalCode (Postcode, Street, Block, Country, BuildingName) VALUES ${tuples.join(",")}`).catch(() => {});
+      await req.query(`INSERT INTO Mas_PostalCode (Postcode, Street, Block, Country, BuildingName) VALUES ${tuples.join(",")}`).catch(() => { });
     }
     console.log(`✅ [Auto-Provision] Mas_PostalCode hydrated (${records.length} postal codes).`);
   } catch (err) {
@@ -1235,7 +1328,7 @@ async function pushActiveOrderToRemote(orderIdOrNumber, customRemotePool, custom
             UPDATE RestaurantOrderCur 
             SET isOrderClosed = 1, StatusCode = 3, ModifiedOn = GETDATE() 
             WHERE OrderId = @oid
-          `).catch(() => {});
+          `).catch(() => { });
         return;
       }
       return;
@@ -1288,12 +1381,12 @@ async function pushActiveOrderToRemote(orderIdOrNumber, customRemotePool, custom
       await remotePool.request().query(`
         DELETE FROM RestaurantOrderDetailCur 
         WHERE OrderId = '${orderId}' AND StatusCode = 1 AND OrderDetailId NOT IN (${cleanDetailIds})
-      `).catch(() => {});
+      `).catch(() => { });
     } else {
       await remotePool.request().query(`
         DELETE FROM RestaurantOrderDetailCur 
         WHERE OrderId = '${orderId}' AND StatusCode = 1
-      `).catch(() => {});
+      `).catch(() => { });
     }
 
     for (const lod of localDetails) {
@@ -1353,7 +1446,7 @@ async function pushActiveOrderToRemote(orderIdOrNumber, customRemotePool, custom
                 CurrentOrderId = @currOrder, CustomerName = @custName, Pax = @pax,
                 LockedByName = @lockedBy, entry_status = @entryStatus, ModifiedOn = @modifiedOn
             WHERE TableNumber = @tblNo
-          `).catch(() => {});
+          `).catch(() => { });
       }
     }
 
@@ -1395,8 +1488,8 @@ async function syncOperationalStateFromRemote(remotePool, localPool) {
         );
       END;
     `;
-    await localPool.request().query(createDeletedLogTblSql).catch(() => {});
-    await remotePool.request().query(createDeletedLogTblSql).catch(() => {});
+    await localPool.request().query(createDeletedLogTblSql).catch(() => { });
+    await remotePool.request().query(createDeletedLogTblSql).catch(() => { });
 
     // Table PK lookup map for Category A and Category B tables deletion synchronization
     const deletionTablePkMap = {
@@ -1428,6 +1521,7 @@ async function syncOperationalStateFromRemote(remotePool, localPool) {
       'RewardPointDetails': 'Id',
       'LoyaltyCustomer': 'LoyaltyCustomerId',
       'LoyaltyVisit': 'LoyaltyVisitId',
+      'PromotionMaster': 'PromotionId',
       'CustomerDishLoyaltyState': 'CustomerId',
       'CreditCustomerMaster': 'CustomerId',
       'CustomerCreditTransactions': 'TransactionId',
@@ -1443,16 +1537,16 @@ async function syncOperationalStateFromRemote(remotePool, localPool) {
     for (const del of localDeletions.recordset) {
       if (CATEGORY_A_SET.has(del.TableName.toLowerCase())) {
         // Discard local deletion of Category A table to prevent polluting Remote source of truth
-        await localPool.request().input("id", del.Id).query("DELETE FROM SyncDeletedLog WHERE Id = @id").catch(() => {});
+        await localPool.request().input("id", del.Id).query("DELETE FROM SyncDeletedLog WHERE Id = @id").catch(() => { });
         continue;
       }
       const pkName = deletionTablePkMap[del.TableName] || 'Id';
       await remotePool.request()
         .input("recId", del.RecordId)
-        .query(`DELETE FROM [dbo].[${del.TableName}] WHERE [${pkName}] = @recId`).catch(() => {});
+        .query(`DELETE FROM [dbo].[${del.TableName}] WHERE [${pkName}] = @recId`).catch(() => { });
       await localPool.request()
         .input("id", del.Id)
-        .query("DELETE FROM SyncDeletedLog WHERE Id = @id").catch(() => {});
+        .query("DELETE FROM SyncDeletedLog WHERE Id = @id").catch(() => { });
     }
 
     // Process Remote Deletions -> Local DB (Category A and Category B)
@@ -1461,10 +1555,10 @@ async function syncOperationalStateFromRemote(remotePool, localPool) {
       const pkName = deletionTablePkMap[rDel.TableName] || 'Id';
       await localPool.request()
         .input("recId", rDel.RecordId)
-        .query(`DELETE FROM [dbo].[${rDel.TableName}] WHERE [${pkName}] = @recId`).catch(() => {});
+        .query(`DELETE FROM [dbo].[${rDel.TableName}] WHERE [${pkName}] = @recId`).catch(() => { });
       await remotePool.request()
         .input("id", rDel.Id)
-        .query("DELETE FROM SyncDeletedLog WHERE Id = @id").catch(() => {});
+        .query("DELETE FROM SyncDeletedLog WHERE Id = @id").catch(() => { });
     }
 
     // 0A. Master Catalog Sync: verify all menu, catalog, settings & terminals every 3 minutes (or on first run)
@@ -1491,7 +1585,7 @@ async function syncOperationalStateFromRemote(remotePool, localPool) {
             UPDATE DailyOrderSequenceNumber SET NextDailyOrderSequenceNumber = @val;
           ELSE
             INSERT INTO DailyOrderSequenceNumber (NextDailyOrderSequenceNumber) VALUES (@val);
-        `).catch(() => {});
+        `).catch(() => { });
     }
 
     // 2. 1-Way Floor Plan Table State Sync: Push Local DB Table State -> Remote DB ONLY
@@ -1527,7 +1621,7 @@ async function syncOperationalStateFromRemote(remotePool, localPool) {
           WHERE TableNumber = @tblNo
         `).then(() => {
           tableSyncStateMap.set(tblKey, stateSig);
-        }).catch(() => {});
+        }).catch(() => { });
     }
 
     // 3. 1-Way CartItems Sync: Push Local DB -> Remote DB ONLY
@@ -1551,7 +1645,7 @@ async function syncOperationalStateFromRemote(remotePool, localPool) {
             INSERT INTO CartItems (Id, CartId, CartPayload, UpdatedAt) VALUES (@id, @cartId, @payload, GETDATE());
         `).then(() => {
           cartSyncStateMap.set(cartKey, cartSig);
-        }).catch(() => {});
+        }).catch(() => { });
     }
 
     // Prune stale entries in cartSyncStateMap to keep memory strictly bounded
@@ -1578,7 +1672,7 @@ async function syncOperationalStateFromRemote(remotePool, localPool) {
       if (lco.OrderId) {
         await remotePool.request().query(`
           UPDATE RestaurantOrderCur SET isOrderClosed = 1, StatusCode = 3, ModifiedOn = GETDATE() WHERE OrderId = '${lco.OrderId}' AND (isOrderClosed = 0 OR isOrderClosed IS NULL)
-        `).catch(() => {});
+        `).catch(() => { });
       }
     }
 
@@ -1649,9 +1743,9 @@ async function replicateViewsFromRemote(remotePool, localPool) {
         const viewDef = defRes.recordset[0]?.ViewDef;
         if (viewDef) {
           const createOrAlterSql = viewDef.replace(/CREATE\s+VIEW/i, 'CREATE OR ALTER VIEW');
-          await localPool.request().query(createOrAlterSql).catch(() => {});
+          await localPool.request().query(createOrAlterSql).catch(() => { });
         }
-      } catch (_) {}
+      } catch (_) { }
     }
     console.log("✅ [Auto-Provision] Database views replicated successfully to Local DB!");
   } catch (err) {
@@ -1708,12 +1802,12 @@ async function replicateDefaultConstraintsFromRemote(remotePool, localPool) {
               await localPool.request().query(`
                 ALTER TABLE [dbo].[${row.TableName}] 
                 ADD CONSTRAINT [${fallbackName}] DEFAULT ${row.DefaultDefinition} FOR [${row.ColumnName}]
-              `).catch(() => {});
+              `).catch(() => { });
             });
             addedCount++;
             localSet.add(key);
           }
-        } catch (_) {}
+        } catch (_) { }
       }
     }
     if (addedCount > 0) {

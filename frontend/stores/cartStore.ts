@@ -8,6 +8,8 @@ import { socket } from "../constants/socket";
 import { useAuthStore } from "./authStore";
 import { useOrderContextStore } from "./orderContextStore";
 
+const _fetchGenerations: Record<string, number> = {};
+
 
 /* ================= TYPES ================= */
 
@@ -731,6 +733,10 @@ export const useCartStore = create<CartState>()(
         if (get().deletingItems.has(lineItemId)) return; // 🛡️ Double-click protection
 
         const newVersion = (get().operationVersion[currentContextId] || 0) + 1;
+        const cleanClearTableId = String(tableId).replace(/^\{|\}$/g, "").trim().toLowerCase();
+        if (cleanClearTableId) {
+          _fetchGenerations[cleanClearTableId] = (_fetchGenerations[cleanClearTableId] || 0) + 1;
+        }
         const now = Date.now();
         if (__DEV__) console.log(`[TRACE] [${now}] [${currentContextId}] DELETE_START | ID: ${lineItemId} | Version: ${newVersion}`);
 
@@ -800,7 +806,7 @@ export const useCartStore = create<CartState>()(
           });
 
           // Emit socket sync for others
-          socket.emit("cart_updated", { tableId: tableId.toLowerCase() });
+          socket.emit("cart_updated", { tableId: tableId.toLowerCase(), originSocketId: socket.id });
 
         } catch (err) {
           console.error("❌ [CartStore] DELETE_FAILED:", err);
@@ -832,6 +838,10 @@ export const useCartStore = create<CartState>()(
         if (!tableId || !currentContextId) return;
 
         const newVersion = (get().operationVersion[currentContextId] || 0) + 1;
+        const cleanClearTableId = String(tableId).replace(/^\{|\}$/g, "").trim().toLowerCase();
+        if (cleanClearTableId) {
+          _fetchGenerations[cleanClearTableId] = (_fetchGenerations[cleanClearTableId] || 0) + 1;
+        }
         const now = Date.now();
         if (__DEV__) console.log(`[TRACE] [${now}] [${currentContextId}] Mutate: CLEAR_CART | START | NewVersion: ${newVersion}`);
 
@@ -1467,6 +1477,12 @@ export const useCartStore = create<CartState>()(
         const fetchStartTime = Date.now();
 
         const doFetch = async () => {
+          const myGen = (_fetchGenerations[cleanTableId] = (_fetchGenerations[cleanTableId] || 0) + 1);
+          const perfFetchT0 = performance.now();
+          const trace = (globalThis as any).__posPerfTrace;
+          if (trace) {
+            console.log(`⏱️ [PERF] [${trace.id}] cart_fetch_start table=${cleanTableId} since_select=${trace.tableSelectT0 ? Math.round(perfFetchT0 - trace.tableSelectT0) : -1}ms`);
+          }
           try {
             const now = Date.now();
             const state = get();
@@ -1518,7 +1534,7 @@ export const useCartStore = create<CartState>()(
             const lastEdit = state.lastLocalUpdate[currentContext] || 0;
             const timeSinceLastEdit = now - lastEdit;
 
-            if (__DEV__) console.log(`[TRACE] [${now}] [${currentContext}] fetchCartFromDB: START | Table: ${tableId} | LastEdit: ${timeSinceLastEdit}ms ago`);
+            if (__DEV__) console.log(`[TRACE] [${now}] [${currentContext}] fetchCartFromDB: START | Table: ${tableId} | LastEdit: ${lastEdit ? `${timeSinceLastEdit}ms ago` : "never"}`);
 
             // 🛡️ DYNAMIC SHIELD: Latency protection (bypassed if force is true)
             if (!force && (timeSinceLastEdit < 600 || lastEdit > fetchStartTime)) {
@@ -1675,6 +1691,14 @@ export const useCartStore = create<CartState>()(
               }
             });
 
+            if (_fetchGenerations[cleanTableId] !== myGen) {
+              if (__DEV__) console.log(`🛡️ [TRACE] [${Date.now()}] [${resolvedContextId}] fetchCartFromDB: DISCARDED STALE RESPONSE | Table: ${cleanTableId} | gen=${myGen} != ${_fetchGenerations[cleanTableId]}`);
+              return;
+            }
+
+            if (trace) {
+              console.log(`⏱️ [PERF] [${trace.id}] cart_fetch_done table=${cleanTableId} fetchMs=${Math.round(performance.now() - perfFetchT0)}ms since_select=${trace.tableSelectT0 ? Math.round(performance.now() - trace.tableSelectT0) : -1}ms`);
+            }
             if (__DEV__) console.log(`[TRACE] [${Date.now()}] [${resolvedContextId}] fetchCartFromDB: APPLYING | Items: ${mergedItems.length}`);
 
             set((state) => {

@@ -27,6 +27,12 @@
       "android": {
         "buildType": "apk"
       }
+    },
+    "production-apk": {
+      "autoIncrement": true,
+      "android": {
+        "buildType": "apk"
+      }
     }
   },
   "submit": {

@@ -6,6 +6,12 @@ if (fs.existsSync(plainEnvPath)) {
 }
 const sql = require("mssql"); 
 
+function isPoolAcquisitionTimeout(err) {
+  if (!err) return false;
+  const msg = String(err.message || "");
+  return err.name === "TimeoutError" || msg.includes("operation timed out for an unknown reason");
+}
+
 // --- Local Database Config (Primary for fast offline & online operations) ---
 let rawLocalServer = process.env.LOCAL_DB_SERVER || "127.0.0.1";
 let localServerHost = rawLocalServer;
@@ -33,7 +39,7 @@ const localDbConfig = {
     keepAlive: true,
     ...(localInstanceName ? { instanceName: localInstanceName } : {})
   },
-  connectionTimeout: 3000,
+  connectionTimeout: 15000,
   requestTimeout: 30000,
   pool: {
     max: 100,
@@ -270,6 +276,10 @@ async function connectLocal(isInitial = false) {
   try {
     newPool = new sql.ConnectionPool(localDbConfig);
     newPool.on("error", (err) => {
+      if (isPoolAcquisitionTimeout(err)) {
+        console.warn("⚠️ [Local DB Pool Acquisition Timeout]:", err.message);
+        return;
+      }
       console.error("⚠️ [Local DB Pool Error]:", err.message);
       handleLocalDisconnect(err.message);
     });
@@ -359,6 +369,10 @@ async function connectLocalWithRetry(retries = 3, delay = 2000) {
       const pool = await new sql.ConnectionPool(localDbConfig).connect();
       console.log("✅ [Local DB] Connected Successfully");
       pool.on("error", (err) => {
+        if (isPoolAcquisitionTimeout(err)) {
+          console.warn("⚠️ [Local DB Pool Acquisition Timeout]:", err.message);
+          return;
+        }
         console.error("⚠️ [Local DB Pool Error]:", err.message);
         handleLocalDisconnect(err.message);
       });
@@ -630,6 +644,27 @@ function stopDatabaseSupervisors() {
   console.log("🛑 [DB Supervisors] All database reconnection timers and intervals stopped.");
 }
 
+const poolMetricsStartedAt = new Date().toISOString();
+
+function getLocalPoolMetrics() {
+  const tarnPool = localPoolInstance && localPoolInstance.pool;
+  return {
+    startedAt: poolMetricsStartedAt,
+    timestamp: new Date().toISOString(),
+    config: {
+      max: localDbConfig.pool.max,
+      min: localDbConfig.pool.min,
+      idleTimeoutMillis: localDbConfig.pool.idleTimeoutMillis,
+    },
+    current: {
+      used: tarnPool && typeof tarnPool.numUsed === "function" ? tarnPool.numUsed() : 0,
+      free: tarnPool && typeof tarnPool.numFree === "function" ? tarnPool.numFree() : 0,
+      pendingAcquires: tarnPool && typeof tarnPool.numPendingAcquires === "function" ? tarnPool.numPendingAcquires() : 0,
+      pendingCreates: tarnPool && typeof tarnPool.numPendingCreates === "function" ? tarnPool.numPendingCreates() : 0,
+    },
+  };
+}
+
 const initialLocalPromise = connectLocalWithRetry(3, 2000);
 
 const poolPromise = {
@@ -669,6 +704,7 @@ module.exports = {
     handleLocalDisconnect,
     handleRemoteDisconnect,
     stopDatabaseSupervisors,
+    getLocalPoolMetrics,
     getLocalSupervisorStatus: () => ({
       isOnline: isLocalConnected && localPoolInstance && localPoolInstance.connected,
       isReconnecting: isLocalReconnecting,

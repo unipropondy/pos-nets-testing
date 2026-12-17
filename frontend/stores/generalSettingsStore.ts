@@ -33,6 +33,9 @@ export interface GeneralSettings {
   enableReceiptPrint: boolean;
   enableVoiceSuccess: boolean;
   enableNotificationSound: boolean;
+  enableKiosk: boolean;
+  enableKioskTable: boolean;
+  kioskFavouriteTitle: string;
   menuNavigationMode: "scroll" | "prev_next";
 }
 
@@ -75,6 +78,9 @@ export const useGeneralSettingsStore = create<GeneralSettingsState>()(
         enableReceiptPrint: true,
         enableVoiceSuccess: true,
         enableNotificationSound: true,
+        enableKiosk: false,
+        enableKioskTable: false,
+        kioskFavouriteTitle: "Favourite",
         menuNavigationMode: "scroll",
       },
       loading: false,
@@ -117,6 +123,9 @@ export const useGeneralSettingsStore = create<GeneralSettingsState>()(
                 enableReceiptPrint: data.EnableReceiptPrint !== undefined ? Boolean(data.EnableReceiptPrint) : true,
                 enableVoiceSuccess: data.EnableVoiceSuccess !== undefined ? Boolean(data.EnableVoiceSuccess) : true,
                 enableNotificationSound: data.EnableNotificationSound !== undefined ? Boolean(data.EnableNotificationSound) : true,
+                enableKiosk: data.EnableKiosk !== undefined ? Boolean(data.EnableKiosk) : false,
+                enableKioskTable: data.Enablekiosktable !== undefined ? Boolean(data.Enablekiosktable) : (data.enablekiosktable !== undefined ? Boolean(data.enablekiosktable) : false),
+                kioskFavouriteTitle: (data.KioskFavouriteTitle && String(data.KioskFavouriteTitle).trim()) ? String(data.KioskFavouriteTitle).trim() : "Favourite",
                 menuNavigationMode: (data.MenuNavigationMode === "prev_next" || data.MenuNavigationMode === "prevNext") ? "prev_next" : (data.MenuNavigationMode || state.settings.menuNavigationMode || "scroll"),
               },
             }));
@@ -156,6 +165,9 @@ export const useGeneralSettingsStore = create<GeneralSettingsState>()(
             enableKDSPrint: updatedSettings.enableKDSPrint,
             enableCombo: updatedSettings.enableCombo,
             enableQuickServe: updatedSettings.enableQuickServe,
+            enableKiosk: updatedSettings.enableKiosk,
+            enableKioskTable: updatedSettings.enableKioskTable,
+            kioskFavouriteTitle: updatedSettings.kioskFavouriteTitle?.trim() || "Favourite",
             quickServeEnableKOT: updatedSettings.quickServeEnableKOT,
             quickServeEnableKDS: updatedSettings.quickServeEnableKDS,
             quickServeEnableKDSPrinter: updatedSettings.quickServeEnableKDSPrinter,

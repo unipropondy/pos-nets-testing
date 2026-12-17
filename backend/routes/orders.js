@@ -4,6 +4,35 @@ const router = express.Router();
 const sql = require("mssql");
 const { poolPromise } = require("../config/db");
 const { authenticateToken } = require("../middleware/auth");
+const dbConcurrencyLimiter = require("../utils/dbConcurrencyLimiter");
+
+// 🛡️ Self-healing DB check for Kiosk fields on RestaurantOrderCur
+poolPromise.then(async (pool) => {
+  try {
+    await pool.request().query(`
+      IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'RestaurantOrderCur' AND COLUMN_NAME = 'TentNumber')
+        ALTER TABLE RestaurantOrderCur ADD TentNumber NVARCHAR(50) NULL;
+      IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'RestaurantOrderCur' AND COLUMN_NAME = 'IsSelfCollect')
+        ALTER TABLE RestaurantOrderCur ADD IsSelfCollect BIT NULL DEFAULT 0;
+      IF NOT EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'RestaurantOrderCur' AND COLUMN_NAME = 'IsTentNumber')
+        ALTER TABLE RestaurantOrderCur ADD IsTentNumber BIT NULL DEFAULT 0;
+    `);
+  } catch (e) {
+    console.warn("⚠️ [orders.js] Schema check for TentNumber/IsSelfCollect:", e.message);
+  }
+}).catch(() => {});
+
+const withDbLimiter = async (_req, res, next) => {
+  let release;
+  try {
+    release = await dbConcurrencyLimiter.acquire();
+  } catch (err) {
+    return res.status(err.statusCode || 503).json({ success: false, error: err.message });
+  }
+  res.once("finish", release);
+  res.once("close", release);
+  return next();
+};
 
 router.use((req, res, next) => {
   // Allow customer guest QR endpoints to bypass token check
@@ -141,8 +170,11 @@ function getSingaporeDateString() {
  * Get or Generate Order ID for a table
  * Returns existing ID if table is active, otherwise generates a new one.
  */
-async function getOrGenerateOrderId(req, tableId) {
+async function getOrGenerateOrderId(req, tableId, activeTx = null) {
   const pool = await poolPromise;
+  const makeReq = () => (activeTx ? new sql.Request(activeTx) : pool.request());
+  const txStart = activeTx ? "" : "BEGIN TRANSACTION;";
+  const txEnd = activeTx ? "" : "COMMIT TRANSACTION;";
   const isTakeaway =
     !tableId ||
     tableId === "undefined" ||
@@ -159,42 +191,33 @@ async function getOrGenerateOrderId(req, tableId) {
 
       let dailySequence = 1;
 
-      const seqResult = await pool
-        .request()
+      const seqResult = await makeReq()
         .input("RestId", sql.UniqueIdentifier, String(currentBizId))
         .input("Today", sql.Date, todayStr)
         .input("Prefix", sql.VarChar(20), datePrefix)
         .query(`
-          BEGIN TRANSACTION;
+          ${txStart}
           IF NOT EXISTS (SELECT 1 FROM OrderSequences WITH (UPDLOCK, HOLDLOCK) WHERE RestaurantId = @RestId AND SequenceDate = @Today)
           BEGIN
-              INSERT INTO OrderSequences (RestaurantId, SequenceDate, LastNumber) VALUES (@RestId, @Today, 0);
+              DECLARE @CurMax INT = 0;
+              DECLARE @HistMax INT = 0;
+              DECLARE @SetMax INT = 0;
+              SELECT @CurMax = ISNULL(MAX(TRY_CAST(SUBSTRING(OrderNumber, CHARINDEX('-', OrderNumber) + 1, 10) AS INT)), 0)
+              FROM RestaurantOrderCur WHERE OrderNumber LIKE @Prefix + '-%';
+              SELECT @HistMax = ISNULL(MAX(TRY_CAST(SUBSTRING(OrderNumber, CHARINDEX('-', OrderNumber) + 1, 10) AS INT)), 0)
+              FROM RestaurantOrder WHERE OrderNumber LIKE @Prefix + '-%';
+              SELECT @SetMax = ISNULL(MAX(TRY_CAST(SUBSTRING(BillNo, CHARINDEX('-', BillNo) + 1, 10) AS INT)), 0)
+              FROM SettlementHeader WHERE BillNo LIKE @Prefix + '-%';
+              DECLARE @InitMax INT = @CurMax;
+              IF @HistMax > @InitMax SET @InitMax = @HistMax;
+              IF @SetMax > @InitMax SET @InitMax = @SetMax;
+              INSERT INTO OrderSequences (RestaurantId, SequenceDate, LastNumber) VALUES (@RestId, @Today, @InitMax);
           END
-
-          DECLARE @CurMax INT = 0;
-          DECLARE @SetMax INT = 0;
-          DECLARE @SeqMax INT = 0;
-
-          SELECT @SeqMax = ISNULL(LastNumber, 0) FROM OrderSequences WHERE RestaurantId = @RestId AND SequenceDate = @Today;
-
-          SELECT @CurMax = ISNULL(MAX(TRY_CAST(SUBSTRING(OrderNumber, CHARINDEX('-', OrderNumber) + 1, 10) AS INT)), 0)
-          FROM RestaurantOrderCur
-          WHERE OrderNumber LIKE @Prefix + '-%';
-
-          SELECT @SetMax = ISNULL(MAX(TRY_CAST(SUBSTRING(BillNo, CHARINDEX('-', BillNo) + 1, 10) AS INT)), 0)
-          FROM SettlementHeader
-          WHERE BillNo LIKE @Prefix + '-%';
-
-          DECLARE @NextNum INT = @SeqMax;
-          IF @CurMax > @NextNum SET @NextNum = @CurMax;
-          IF @SetMax > @NextNum SET @NextNum = @SetMax;
-
-          SET @NextNum = @NextNum + 1;
-
-          UPDATE OrderSequences SET LastNumber = @NextNum WHERE RestaurantId = @RestId AND SequenceDate = @Today;
-
-          SELECT @NextNum AS LastNumber;
-          COMMIT TRANSACTION;
+          UPDATE OrderSequences WITH (UPDLOCK, HOLDLOCK)
+          SET LastNumber = LastNumber + 1
+          OUTPUT INSERTED.LastNumber
+          WHERE RestaurantId = @RestId AND SequenceDate = @Today;
+          ${txEnd}
         `);
 
       dailySequence = seqResult.recordset[0]?.LastNumber || 1;
@@ -204,14 +227,7 @@ async function getOrGenerateOrderId(req, tableId) {
         "🔥 [Critical] Takeaway OrderID Generation Failed:",
         err.message,
       );
-      const datePrefix = getSingaporeDateString();
-      const countRes = await pool
-        .request()
-        .query(
-          `SELECT ISNULL(MAX(TRY_CAST(SUBSTRING(OrderNumber, CHARINDEX('-', OrderNumber) + 1, 10) AS INT)), 0) + 1 AS LastNumber FROM RestaurantOrderCur WHERE OrderNumber LIKE '${datePrefix}%'`,
-        );
-      const emergencySeq = countRes.recordset[0]?.LastNumber || 1;
-      return `${datePrefix}-${String(emergencySeq).padStart(4, "0")}`;
+      throw err;
     }
   }
 
@@ -249,7 +265,14 @@ async function getOrGenerateOrderId(req, tableId) {
         .query(`
           UPDATE TableMaster 
           SET CurrentOrderId = NULL, TotalAmount = 0, StartTime = NULL 
-          WHERE TableNumber = @tid OR (TRY_CAST(@tid AS UNIQUEIDENTIFIER) IS NOT NULL AND TableId = TRY_CAST(@tid AS UNIQUEIDENTIFIER));
+          WHERE (
+      (TRY_CAST(@tid AS UNIQUEIDENTIFIER) IS NOT NULL AND TableId = TRY_CAST(@tid AS UNIQUEIDENTIFIER))
+      OR (
+        TRY_CAST(@tid AS UNIQUEIDENTIFIER) IS NULL
+        AND TableNumber = @tid
+        AND (SELECT COUNT(*) FROM TableMaster WHERE TableNumber = @tid) = 1
+      )
+    );
 
           UPDATE RestaurantOrderCur
           SET isOrderClosed = 1, ModifiedOn = GETDATE()
@@ -332,48 +355,33 @@ async function getOrGenerateOrderId(req, tableId) {
     let dailySequence = 1;
 
     // 3. ATOMIC ATTEMPT: Use MERGE or Transaction for Sequence
-    const seqResult = await pool
-      .request()
+    const seqResult = await makeReq()
       .input("RestId", sql.UniqueIdentifier, String(currentBizId))
       .input("Today", sql.Date, todayStr)
       .input("Prefix", sql.VarChar(20), datePrefix)
       .query(`
-        BEGIN TRANSACTION;
+        ${txStart}
         IF NOT EXISTS (SELECT 1 FROM OrderSequences WITH (UPDLOCK, HOLDLOCK) WHERE RestaurantId = @RestId AND SequenceDate = @Today)
         BEGIN
-            INSERT INTO OrderSequences (RestaurantId, SequenceDate, LastNumber) VALUES (@RestId, @Today, 0);
+            DECLARE @CurMax INT = 0;
+            DECLARE @HistMax INT = 0;
+            DECLARE @SetMax INT = 0;
+            SELECT @CurMax = ISNULL(MAX(TRY_CAST(SUBSTRING(OrderNumber, CHARINDEX('-', OrderNumber) + 1, 10) AS INT)), 0)
+            FROM RestaurantOrderCur WHERE OrderNumber LIKE @Prefix + '-%';
+            SELECT @HistMax = ISNULL(MAX(TRY_CAST(SUBSTRING(OrderNumber, CHARINDEX('-', OrderNumber) + 1, 10) AS INT)), 0)
+            FROM RestaurantOrder WHERE OrderNumber LIKE @Prefix + '-%';
+            SELECT @SetMax = ISNULL(MAX(TRY_CAST(SUBSTRING(BillNo, CHARINDEX('-', BillNo) + 1, 10) AS INT)), 0)
+            FROM SettlementHeader WHERE BillNo LIKE @Prefix + '-%';
+            DECLARE @InitMax INT = @CurMax;
+            IF @HistMax > @InitMax SET @InitMax = @HistMax;
+            IF @SetMax > @InitMax SET @InitMax = @SetMax;
+            INSERT INTO OrderSequences (RestaurantId, SequenceDate, LastNumber) VALUES (@RestId, @Today, @InitMax);
         END
-
-        DECLARE @CurMax INT = 0;
-        DECLARE @HistMax INT = 0;
-        DECLARE @SetMax INT = 0;
-        DECLARE @SeqMax INT = 0;
-
-        SELECT @SeqMax = ISNULL(LastNumber, 0) FROM OrderSequences WHERE RestaurantId = @RestId AND SequenceDate = @Today;
-
-        SELECT @CurMax = ISNULL(MAX(TRY_CAST(SUBSTRING(OrderNumber, CHARINDEX('-', OrderNumber) + 1, 10) AS INT)), 0)
-        FROM RestaurantOrderCur
-        WHERE OrderNumber LIKE @Prefix + '-%';
-
-        SELECT @HistMax = ISNULL(MAX(TRY_CAST(SUBSTRING(OrderNumber, CHARINDEX('-', OrderNumber) + 1, 10) AS INT)), 0)
-        FROM RestaurantOrder
-        WHERE OrderNumber LIKE @Prefix + '-%';
-
-        SELECT @SetMax = ISNULL(MAX(TRY_CAST(SUBSTRING(BillNo, CHARINDEX('-', BillNo) + 1, 10) AS INT)), 0)
-        FROM SettlementHeader
-        WHERE BillNo LIKE @Prefix + '-%';
-
-        DECLARE @NextNum INT = @SeqMax;
-        IF @CurMax > @NextNum SET @NextNum = @CurMax;
-        IF @HistMax > @NextNum SET @NextNum = @HistMax;
-        IF @SetMax > @NextNum SET @NextNum = @SetMax;
-
-        SET @NextNum = @NextNum + 1;
-
-        UPDATE OrderSequences SET LastNumber = @NextNum WHERE RestaurantId = @RestId AND SequenceDate = @Today;
-
-        SELECT @NextNum AS LastNumber;
-        COMMIT TRANSACTION;
+        UPDATE OrderSequences WITH (UPDLOCK, HOLDLOCK)
+        SET LastNumber = LastNumber + 1
+        OUTPUT INSERTED.LastNumber
+        WHERE RestaurantId = @RestId AND SequenceDate = @Today;
+        ${txEnd}
       `);
 
     dailySequence = seqResult.recordset[0]?.LastNumber || 1;
@@ -381,8 +389,7 @@ async function getOrGenerateOrderId(req, tableId) {
     const displayOrderId = `${datePrefix}-${String(dailySequence).padStart(4, "0")}`;
 
     // 4. Atomic Update of Table Status
-    await pool
-      .request()
+    await makeReq()
       .input("tid", sql.VarChar(50), cleanId)
       .input("oid", sql.NVarChar(50), displayOrderId)
       .query(
@@ -392,15 +399,7 @@ async function getOrGenerateOrderId(req, tableId) {
     return displayOrderId;
   } catch (err) {
     console.error("🔥 [Critical] OrderID Generation Failed:", err.message);
-    // FALLBACK: Use MAX + 1 as emergency instead of returning "NEW"
-    const datePrefix = getSingaporeDateString();
-    const countRes = await pool
-      .request()
-      .query(
-        `SELECT ISNULL(MAX(TRY_CAST(SUBSTRING(OrderNumber, CHARINDEX('-', OrderNumber) + 1, 10) AS INT)), 0) + 1 AS LastNumber FROM RestaurantOrderCur WHERE OrderNumber LIKE '${datePrefix}%'`,
-      );
-    const emergencySeq = countRes.recordset[0]?.LastNumber || 1;
-    return `${datePrefix}-${String(emergencySeq).padStart(4, "0")}`;
+    throw err;
   }
 }
 
@@ -932,7 +931,10 @@ async function syncTableStatus(req, tableId) {
     END
     ELSE
     BEGIN
-      SELECT TOP 1 @TableNo = TableNumber, @TableId = TableId, @CurrentOrderId = CurrentOrderId FROM TableMaster WHERE TableNumber = @tid;
+      IF (SELECT COUNT(*) FROM TableMaster WHERE TableNumber = @tid) = 1
+      BEGIN
+        SELECT TOP 1 @TableNo = TableNumber, @TableId = TableId, @CurrentOrderId = CurrentOrderId FROM TableMaster WHERE TableNumber = @tid;
+      END
     END
 
     IF @TableNo IS NULL SET @TableNo = @tid;
@@ -943,7 +945,15 @@ async function syncTableStatus(req, tableId) {
     SELECT TOP 1 @ActualOrderId = OrderId, @ActualOrderNo = OrderNumber
     FROM RestaurantOrderCur 
     WHERE (RTRIM(LTRIM(Tableno)) = RTRIM(LTRIM(@TableNo)) OR RTRIM(LTRIM(Tableno)) = RTRIM(LTRIM(@tid)))
-      AND (isOrderClosed = 0 OR isOrderClosed IS NULL)
+      AND (
+        (isOrderClosed = 0 OR isOrderClosed IS NULL)
+        OR (entry_status = 'K' AND OrderNumber = @CurrentOrderId)
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM TableMaster tm2
+        WHERE tm2.CurrentOrderId = RestaurantOrderCur.OrderNumber
+          AND tm2.TableId <> @TableId
+      )
     ORDER BY CASE WHEN OrderNumber = @CurrentOrderId THEN 0 ELSE 1 END, CreatedOn DESC;
 
     DECLARE @TakeawayOverride INT = 0;
@@ -1054,7 +1064,14 @@ async function syncTableStatus(req, tableId) {
                     END,
         CurrentOrderId = @ActualOrderNo,
         ModifiedOn = GETDATE()
-    WHERE TableNumber = @tid OR (TRY_CAST(@tid AS UNIQUEIDENTIFIER) IS NOT NULL AND TableId = TRY_CAST(@tid AS UNIQUEIDENTIFIER));
+    WHERE (
+      (TRY_CAST(@tid AS UNIQUEIDENTIFIER) IS NOT NULL AND TableId = TRY_CAST(@tid AS UNIQUEIDENTIFIER))
+      OR (
+        TRY_CAST(@tid AS UNIQUEIDENTIFIER) IS NULL
+        AND TableNumber = @tid
+        AND (SELECT COUNT(*) FROM TableMaster WHERE TableNumber = @tid) = 1
+      )
+    );
 
     SELECT 
       TableId, Status, entry_status AS entryStatus, PAYMENT_STATUS AS paymentStatus, TotalAmount, ISNULL(CONVERT(VARCHAR, TRY_CONVERT(DATETIME, StartTime), 126), StartTime) AS StartTime, 
@@ -1262,6 +1279,32 @@ router.post("/save-cart", async (req, res) => {
         }
 
         await transaction.commit();
+
+    // Emit live table status update after commit so Category/Table screens update immediately without refresh
+    try {
+      const ioInst = req.app.get("io");
+      if (ioInst && (cleanTid || cleanTableNo)) {
+        const pmUpperEmit = String(paymentMethod || "").trim().toUpperCase();
+        const isYpEmit = pmUpperEmit !== "CASH" && (
+          pmUpperEmit.includes("YEAHPAY") ||
+          pmUpperEmit.includes("PAYNOW") ||
+          pmUpperEmit.includes("CARD") ||
+          pmUpperEmit.includes("WECHAT") ||
+          pmUpperEmit.includes("ALIPAY")
+        );
+        ioInst.emit("table_status_updated", {
+          tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
+          tableNo: cleanTableNo || undefined,
+          status: isTakeaway ? 0 : 1,
+          paymentStatus: isTakeaway ? 0 : 1,
+          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
+          totalAmount: isTakeaway ? 0 : totalAmountVal,
+          currentOrderId: isTakeaway ? null : orderNo,
+          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+        });
+        ioInst.emit("tables_updated");
+      }
+    } catch (_) {}
         txSuccess = true;
         break;
       } catch (e) {
@@ -1283,9 +1326,12 @@ router.post("/save-cart", async (req, res) => {
       console.error("❌ SaveCart SQL Error FULL:", lastErr);
       console.error("❌ SaveCart SQL Message:", lastErr?.message);
       console.error("❌ SaveCart SQL Stack:", lastErr?.stack);
-      require("fs").appendFileSync(
+      require("fs").appendFile(
         "error_log.txt",
         new Date().toISOString() + " " + lastErr?.stack + "\n",
+        (fsErr) => {
+          if (fsErr) console.error("error_log write failed:", fsErr.message);
+        },
       );
       return res.status(500).json({
         error: lastErr?.message || "Failed to save cart to professional tables",
@@ -1306,22 +1352,31 @@ router.post("/save-cart", async (req, res) => {
     }
 
     // Always sync table status to update the payable amount instantly on the main grid via socket/db
-    syncTableStatus(req, cleanId).catch(() => { });
+    syncTableStatus(req, cleanId).catch((err) => {
+      console.error(`⚠️ [PostCommit] syncTableStatus failed for table ${cleanId}:`, err?.message || err);
+    });
 
     // ⚡ INSTANT PUSH: Push active order & items to Remote DB asynchronously (1-Way Local -> Remote)
     if (currentOrderIdResult) {
       setImmediate(() => {
         try {
           const { pushActiveOrderToRemote } = require("../services/syncService");
-          pushActiveOrderToRemote(currentOrderIdResult).catch(() => {});
-        } catch (_) {}
+          pushActiveOrderToRemote(currentOrderIdResult).catch((err) => {
+            console.error(`⚠️ [PostCommit] pushActiveOrderToRemote failed for order ${currentOrderIdResult}:`, err?.message || err);
+          });
+        } catch (err) {
+          console.error(`⚠️ [PostCommit] pushActiveOrderToRemote init failed for order ${currentOrderIdResult}:`, err?.message || err);
+        }
       });
     }
   } catch (err) {
     console.error("SAVE CART ERROR:", err);
-    require("fs").appendFileSync(
+    require("fs").appendFile(
       "error_log.txt",
       new Date().toISOString() + " " + err.stack + "\n",
+      (fsErr) => {
+        if (fsErr) console.error("error_log write failed:", fsErr.message);
+      },
     );
     res.status(500).json({ error: err.message });
   }
@@ -1353,7 +1408,7 @@ setInterval(() => {
   }
 }, 30000);
 
-router.post("/send", async (req, res) => {
+router.post("/send", withDbLimiter, async (req, res) => {
   let tableKey = "";
   let resolveLock, rejectLock;
   try {
@@ -1407,7 +1462,7 @@ router.post("/send", async (req, res) => {
     try {
       // 1. 🚀 GENERATE PROFESSIONAL ID NOW (At the moment of sending)
       // Check if this table already has active SENT items in DB (= additional order)
-      const sentCountCheck = await pool.request()
+      const sentCountCheck = await new sql.Request(transaction)
         .input('tidForCheck', sql.VarChar(50), cleanId)
         .query(`
           DECLARE @TableNoCheck VARCHAR(20);
@@ -1424,7 +1479,7 @@ router.post("/send", async (req, res) => {
       const existingSentCount = sentCountCheck.recordset[0]?.SentCount || 0;
       const isAdditionalOrder = existingSentCount > 0;
 
-      const finalOrderId = await getOrGenerateOrderId(req, cleanId);
+      const finalOrderId = await getOrGenerateOrderId(req, cleanId, transaction);
 
       // 2. FORCE SENT STATUS — use items from client, or fall back to DB items
       let clientItems = items || [];
@@ -1611,6 +1666,32 @@ router.post("/send", async (req, res) => {
         `);
 
       await transaction.commit();
+
+    // Emit live table status update after commit so Category/Table screens update immediately without refresh
+    try {
+      const ioInst = req.app.get("io");
+      if (ioInst && (cleanTid || cleanTableNo)) {
+        const pmUpperEmit = String(paymentMethod || "").trim().toUpperCase();
+        const isYpEmit = pmUpperEmit !== "CASH" && (
+          pmUpperEmit.includes("YEAHPAY") ||
+          pmUpperEmit.includes("PAYNOW") ||
+          pmUpperEmit.includes("CARD") ||
+          pmUpperEmit.includes("WECHAT") ||
+          pmUpperEmit.includes("ALIPAY")
+        );
+        ioInst.emit("table_status_updated", {
+          tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
+          tableNo: cleanTableNo || undefined,
+          status: isTakeaway ? 0 : 1,
+          paymentStatus: isTakeaway ? 0 : 1,
+          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
+          totalAmount: isTakeaway ? 0 : totalAmountVal,
+          currentOrderId: isTakeaway ? null : orderNo,
+          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+        });
+        ioInst.emit("tables_updated");
+      }
+    } catch (_) {}
 
       if (isQROrder) {
         try {
@@ -1927,7 +2008,64 @@ router.get("/cart/:tableId", async (req, res) => {
         : [],
     }));
 
-    res.json({ items, currentOrderId: isRealOrderId ? currentOrderId : null, orderDiscount });
+    let isSettled = false;
+    let finalItems = items;
+    if (finalItems.length === 0 && isRealOrderId) {
+      const settledCheck = await pool
+        .request()
+        .input("billNo", sql.NVarChar(50), currentOrderId)
+        .query("SELECT TOP 1 SettlementID FROM SettlementHeader WHERE BillNo = @billNo");
+      if (settledCheck.recordset.length > 0) {
+        const settledRes = await pool
+          .request()
+          .input("orderNo", sql.NVarChar(50), currentOrderId)
+          .query(`
+            SELECT 
+              d.OrderDetailId as lineItemId, d.DishId as id, ISNULL(d.SongName,'') as songName, d.Quantity as qty,
+              d.PricePerUnit as price,
+              ISNULL(NULLIF(d.DishName,''), dish.Name) as name,
+              d.ModifiersJSON, d.ComboDetailsJSON, d.Remarks as note, d.isTakeAway as isTakeaway,
+              ISNULL(d.DiscountAmount, 0) as discount,
+              ISNULL(d.DiscountType, NULL) as discountType,
+              CAST(ISNULL(dish.IsDiscountAllowed, 1) AS INT) as IsDiscountAllowed,
+              ISNULL(dish.TakeawayCharge, 0) as takeawayCharge,
+              ISNULL(dish.TakeawayCharge, 0) as TakeawayCharge,
+              d.CreatedOn as DateCreated,
+              'SENT' as status,
+              ISNULL(ckt.KitchenTypeCode, '2') as KitchenTypeCode,
+              ISNULL(ISNULL(ckt.KitchenTypeName, cat.CategoryName), 'KITCHEN') as KitchenTypeName,
+              pm.PrinterPath as PrinterIP,
+              ISNULL(dish.isServiceCharge, 1) as isServiceCharge
+            FROM RestaurantOrderDetailCur d
+            JOIN RestaurantOrderCur h ON d.OrderId = h.OrderId
+            LEFT JOIN DishMaster dish ON d.DishId = dish.DishId
+            LEFT JOIN DishGroupMaster dgm ON dish.DishGroupId = dgm.DishGroupId
+            LEFT JOIN CategoryMaster cat ON dgm.CategoryId = cat.CategoryId
+            LEFT JOIN CategoryKitchenType ckt ON dgm.CategoryId = ckt.CategoryId
+            LEFT JOIN (
+              SELECT *, ROW_NUMBER() OVER(PARTITION BY KitchenTypeValue ORDER BY PrinterId) as rn
+              FROM PrintMaster WHERE IsActive = 1 AND IsEnabled = 1 AND PrinterType = 2
+            ) pm ON CAST(ckt.KitchenTypeCode AS VARCHAR(50)) = CAST(pm.KitchenTypeValue AS VARCHAR(50)) AND pm.rn = 1
+            WHERE h.OrderNumber = @orderNo AND d.StatusCode <> 0
+          `);
+        if (settledRes.recordset.length > 0) {
+          isSettled = true;
+          finalItems = settledRes.recordset.map((i) => ({
+            ...i,
+            modifiers: i.ModifiersJSON ? (() => { try { return JSON.parse(i.ModifiersJSON); } catch { return []; } })() : [],
+            comboSelections: i.ComboDetailsJSON ? (() => { try { return JSON.parse(i.ComboDetailsJSON); } catch { return []; } })() : [],
+          }));
+        }
+      }
+    }
+
+    res.json({
+      items: finalItems,
+      currentOrderId: isRealOrderId ? currentOrderId : null,
+      orderDiscount,
+      isSettled,
+      readOnly: isSettled,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -2020,28 +2158,37 @@ router.post("/cancel", async (req, res) => {
           )
         `);
 
-      // 3. Insert Items into SettlementItemDetail (Marked as VOIDED)
-      for (const item of items) {
-        await transaction
+      // 3. Insert Items into SettlementItemDetail (Marked as VOIDED) in chunks of 100
+      const CANCEL_CHUNK_SIZE = 100;
+      for (let i = 0; i < items.length; i += CANCEL_CHUNK_SIZE) {
+        const chunk = items.slice(i, i + CANCEL_CHUNK_SIZE);
+        const reqChunk = transaction
           .request()
           .input("sid", sql.UniqueIdentifier, settlementId)
-          .input("dishId", sql.UniqueIdentifier, item.DishId)
-          .input("dishName", sql.NVarChar(255), item.DishName)
-          .input("songName", sql.NVarChar(255), item.SongName || "")
-          .input("qty", sql.Int, item.Quantity)
-          .input("price", sql.Decimal(18, 2), item.PricePerUnit)
-          .input("catId", sql.UniqueIdentifier, item.CategoryId)
-          .input("catName", sql.NVarChar(255), item.CategoryName)
-          .input("groupName", sql.NVarChar(255), item.DishGroupName)
-          .input("startDate", sql.Date, finalStartDate).query(`
-            INSERT INTO SettlementItemDetail (
-              SettlementID, DishId, DishName,SongName, Qty, Price, Status, OrderDateTime,
-              CategoryId, CategoryName, SubCategoryName, start_date
-            ) VALUES (
-              @sid, @dishId, @dishName,  @songName,@qty, @price, 'VOIDED', GETDATE(),
-              @catId, @catName, @groupName, @startDate
-            )
-          `);
+          .input("startDate", sql.Date, finalStartDate);
+
+        const valuesClauses = chunk.map((item, idx) => {
+          reqChunk
+            .input(`dishId_${idx}`, sql.UniqueIdentifier, item.DishId)
+            .input(`dishName_${idx}`, sql.NVarChar(255), item.DishName)
+            .input(`songName_${idx}`, sql.NVarChar(255), item.SongName || "")
+            .input(`qty_${idx}`, sql.Int, item.Quantity)
+            .input(`price_${idx}`, sql.Decimal(18, 2), item.PricePerUnit)
+            .input(`catId_${idx}`, sql.UniqueIdentifier, item.CategoryId)
+            .input(`catName_${idx}`, sql.NVarChar(255), item.CategoryName)
+            .input(`groupName_${idx}`, sql.NVarChar(255), item.DishGroupName);
+          return `(
+              @sid, @dishId_${idx}, @dishName_${idx}, @songName_${idx}, @qty_${idx}, @price_${idx}, 'VOIDED', GETDATE(),
+              @catId_${idx}, @catName_${idx}, @groupName_${idx}, @startDate
+            )`;
+        });
+
+        await reqChunk.query(`
+          INSERT INTO SettlementItemDetail (
+            SettlementID, DishId, DishName, SongName, Qty, Price, Status, OrderDateTime,
+            CategoryId, CategoryName, SubCategoryName, start_date
+          ) VALUES ${valuesClauses.join(", ")}
+        `);
       }
 
       // 4. Insert into supporting Settlement tables for reporting (Audit Trail)
@@ -2100,6 +2247,32 @@ router.post("/cancel", async (req, res) => {
         );
 
       await transaction.commit();
+
+    // Emit live table status update after commit so Category/Table screens update immediately without refresh
+    try {
+      const ioInst = req.app.get("io");
+      if (ioInst && (cleanTid || cleanTableNo)) {
+        const pmUpperEmit = String(paymentMethod || "").trim().toUpperCase();
+        const isYpEmit = pmUpperEmit !== "CASH" && (
+          pmUpperEmit.includes("YEAHPAY") ||
+          pmUpperEmit.includes("PAYNOW") ||
+          pmUpperEmit.includes("CARD") ||
+          pmUpperEmit.includes("WECHAT") ||
+          pmUpperEmit.includes("ALIPAY")
+        );
+        ioInst.emit("table_status_updated", {
+          tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
+          tableNo: cleanTableNo || undefined,
+          status: isTakeaway ? 0 : 1,
+          paymentStatus: isTakeaway ? 0 : 1,
+          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
+          totalAmount: isTakeaway ? 0 : totalAmountVal,
+          currentOrderId: isTakeaway ? null : orderNo,
+          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+        });
+        ioInst.emit("tables_updated");
+      }
+    } catch (_) {}
 
       // ⚡ INSTANT PUSH: Push cancelled/closed order to Remote DB (1-Way Local -> Remote)
       try {
@@ -2243,6 +2416,32 @@ router.post("/checkout", async (req, res) => {
         `);
 
       await transaction.commit();
+
+    // Emit live table status update after commit so Category/Table screens update immediately without refresh
+    try {
+      const ioInst = req.app.get("io");
+      if (ioInst && (cleanTid || cleanTableNo)) {
+        const pmUpperEmit = String(paymentMethod || "").trim().toUpperCase();
+        const isYpEmit = pmUpperEmit !== "CASH" && (
+          pmUpperEmit.includes("YEAHPAY") ||
+          pmUpperEmit.includes("PAYNOW") ||
+          pmUpperEmit.includes("CARD") ||
+          pmUpperEmit.includes("WECHAT") ||
+          pmUpperEmit.includes("ALIPAY")
+        );
+        ioInst.emit("table_status_updated", {
+          tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
+          tableNo: cleanTableNo || undefined,
+          status: isTakeaway ? 0 : 1,
+          paymentStatus: isTakeaway ? 0 : 1,
+          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
+          totalAmount: isTakeaway ? 0 : totalAmountVal,
+          currentOrderId: isTakeaway ? null : orderNo,
+          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+        });
+        ioInst.emit("tables_updated");
+      }
+    } catch (_) {}
     } catch (txErr) {
       try { await transaction.rollback(); } catch (_) { }
       throw txErr;
@@ -2330,6 +2529,32 @@ router.post("/remove-item", async (req, res) => {
         `);
       await transaction.commit();
 
+    // Emit live table status update after commit so Category/Table screens update immediately without refresh
+    try {
+      const ioInst = req.app.get("io");
+      if (ioInst && (cleanTid || cleanTableNo)) {
+        const pmUpperEmit = String(paymentMethod || "").trim().toUpperCase();
+        const isYpEmit = pmUpperEmit !== "CASH" && (
+          pmUpperEmit.includes("YEAHPAY") ||
+          pmUpperEmit.includes("PAYNOW") ||
+          pmUpperEmit.includes("CARD") ||
+          pmUpperEmit.includes("WECHAT") ||
+          pmUpperEmit.includes("ALIPAY")
+        );
+        ioInst.emit("table_status_updated", {
+          tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
+          tableNo: cleanTableNo || undefined,
+          status: isTakeaway ? 0 : 1,
+          paymentStatus: isTakeaway ? 0 : 1,
+          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
+          totalAmount: isTakeaway ? 0 : totalAmountVal,
+          currentOrderId: isTakeaway ? null : orderNo,
+          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+        });
+        ioInst.emit("tables_updated");
+      }
+    } catch (_) {}
+
       // 🚀 Refresh total immediately
       syncTableStatus(req, tableId).catch(() => { });
 
@@ -2359,16 +2584,40 @@ router.post("/update-item-status", async (req, res) => {
       VOIDED: 0,
     };
 
-    // Fetch orderNumber and TableId so we can emit them correctly
-    const orderRes = await pool
+    // Fetch orderNumber and safely resolve TableId (never fall back to TableNumber alone)
+    const cleanReqTableId = toGuidOrNull(tableId);
+    const ordNumRes = await pool
       .request()
-      .input("id", sql.UniqueIdentifier, lineItemId).query(`
-        SELECT h.OrderNumber, tm.TableId 
-        FROM RestaurantOrderDetailCur d 
-        JOIN RestaurantOrderCur h ON d.OrderId = h.OrderId 
-        LEFT JOIN TableMaster tm ON RTRIM(LTRIM(h.Tableno)) = RTRIM(LTRIM(tm.TableNumber))
+      .input("id", sql.UniqueIdentifier, lineItemId)
+      .query(`
+        SELECT TOP 1 h.OrderNumber
+        FROM RestaurantOrderDetailCur d
+        JOIN RestaurantOrderCur h ON d.OrderId = h.OrderId
         WHERE d.OrderDetailId = @id
       `);
+    const resolvedOrderNumber = ordNumRes.recordset[0]?.OrderNumber || null;
+
+    let safeResolvedTableId = null;
+    if (cleanReqTableId) {
+      const tblCheck = await pool
+        .request()
+        .input("tid", sql.UniqueIdentifier, cleanReqTableId)
+        .query("SELECT TableId FROM TableMaster WHERE TableId = @tid");
+      if (tblCheck.recordset.length === 1) {
+        safeResolvedTableId = tblCheck.recordset[0].TableId;
+      }
+    } else if (resolvedOrderNumber) {
+      const tblByOrder = await pool
+        .request()
+        .input("ordNo", sql.NVarChar(50), resolvedOrderNumber)
+        .query("SELECT TableId FROM TableMaster WHERE CurrentOrderId = @ordNo");
+      if (tblByOrder.recordset.length === 1) {
+        safeResolvedTableId = tblByOrder.recordset[0].TableId;
+      } else if (tblByOrder.recordset.length > 1) {
+        console.warn(`[update-item-status] Ambiguous TableMaster match (${tblByOrder.recordset.length} rows) for Order ${resolvedOrderNumber}; skipping table-specific broadcast.`);
+      }
+    }
+    const orderRes = { recordset: [{ OrderNumber: resolvedOrderNumber, TableId: safeResolvedTableId }] };
 
     const orderId = orderRes.recordset[0]?.OrderNumber;
     const resolvedTableId = orderRes.recordset[0]?.TableId || tableId;
@@ -2386,24 +2635,58 @@ router.post("/update-item-status", async (req, res) => {
       const qrCheck = await pool
         .request()
         .input("id", sql.UniqueIdentifier, lineItemId).query(`
-          SELECT tm.TableId, tm.TableNumber, tm.DiningSection, tm.entry_status, tm.PAYMENT_STATUS, h.OrderId, h.OrderNumber
+          SELECT TOP 1 tm.TableId, tm.TableNumber, tm.DiningSection, tm.entry_status, tm.PAYMENT_STATUS, h.OrderId, h.OrderNumber
           FROM RestaurantOrderDetailCur d
           JOIN RestaurantOrderCur h ON d.OrderId = h.OrderId
           JOIN TableMaster tm ON (
-            RTRIM(LTRIM(h.Tableno)) = RTRIM(LTRIM(tm.TableNumber))
+            tm.CurrentOrderId = h.OrderNumber
+            OR RTRIM(LTRIM(h.Tableno)) = RTRIM(LTRIM(tm.TableNumber))
             OR (TRY_CAST(h.Tableno AS UNIQUEIDENTIFIER) IS NOT NULL AND tm.TableId = TRY_CAST(h.Tableno AS UNIQUEIDENTIFIER))
             OR (TRY_CAST(h.Tableno AS INT) IS NOT NULL AND TRY_CAST(tm.TableNumber AS INT) = TRY_CAST(h.Tableno AS INT))
           )
           WHERE d.OrderDetailId = @id
+          ORDER BY
+            CASE WHEN tm.CurrentOrderId = h.OrderNumber THEN 0 ELSE 1 END,
+            CASE WHEN ISNULL(tm.PAYMENT_STATUS, 0) = 1 THEN 0 ELSE 1 END,
+            CASE WHEN UPPER(LTRIM(RTRIM(ISNULL(tm.entry_status, '')))) IN ('K', 'Q') THEN 0 ELSE 1 END,
+            tm.Status DESC
         `);
 
       if (qrCheck.recordset.length > 0) {
         const row = qrCheck.recordset[0];
-        const isQR = row.entry_status === "q";
-        const isPaid = row.PAYMENT_STATUS === 1;
-        // Only auto-clear the table if it is a QR order (entry_status='q') AND already paid.
-        // Regular dine-in orders are NOT auto-cleared — the cashier still needs to settle them.
-        if (isQR && isPaid) {
+        const entryStatusUpper = String(row.entry_status || "").trim().toUpperCase();
+        const isQR = entryStatusUpper === "Q";
+        const isKiosk = entryStatusUpper === "K";
+        const isPaid = Number(row.PAYMENT_STATUS) === 1;
+
+        let isYeahPayKioskPaid = false;
+        if (isKiosk && isPaid && row.OrderNumber) {
+          const ypCheck = await pool
+            .request()
+            .input("ordNo", sql.NVarChar(50), row.OrderNumber)
+            .query(`
+              SELECT TOP 1 ptd.PaymentTransactionId
+              FROM SettlementHeader sh
+              JOIN PaymentTransactionDetails ptd
+                ON ptd.ReferenceId = sh.SettlementID
+               AND ptd.ReferenceType = 'BILL'
+               AND ISNULL(ptd.Amount, 0) > 0
+              JOIN Paymode pm
+                ON pm.Position = ptd.PayModeId
+              WHERE sh.BillNo = @ordNo
+                AND (
+                  ISNULL(ptd.IsYeahPay, 0) = 1
+                  OR ISNULL(pm.YeahPayEnabled, 0) = 1
+                  OR UPPER(LTRIM(RTRIM(ISNULL(pm.PayMode, '')))) LIKE '%YEAHPAY%'
+                  OR (ISNULL(sh.SER_NAME, '') = 'Kiosk' AND UPPER(LTRIM(RTRIM(ISNULL(pm.PayMode, '')))) = 'PAYNOW')
+                )
+            `);
+          isYeahPayKioskPaid = ypCheck.recordset.length > 0;
+        }
+
+        // Only auto-clear the table if it is a paid QR ('q') order OR a paid Kiosk ('K') order with a verified YeahPay payment.
+        // Kiosk Cash and regular dine-in orders are NOT auto-cleared.
+        if ((isQR && isPaid) || isYeahPayKioskPaid) {
           // Check if there are any items that are NOT served (4) and NOT voided (0)
           const pendingItems = await pool
             .request()
@@ -2526,12 +2809,13 @@ router.get("/active-kitchen", async (req, res) => {
         ISNULL(ckt.KitchenTypeCode, '0') as KitchenTypeCode, 
         ISNULL(ISNULL(ckt.KitchenTypeName, cat.CategoryName), 'KITCHEN') as KitchenTypeName,
         pm.PrinterPath as PrinterIP,
-        tm.TableId, tm.DiningSection, tm.entry_status, tm.PAYMENT_STATUS, tm.Status
-      FROM RestaurantOrderDetailCur d 
-      JOIN RestaurantOrderCur h ON d.OrderId = h.OrderId 
-      LEFT JOIN DishMaster dish ON d.DishId = dish.DishId
-      LEFT JOIN DishGroupMaster dgm ON dish.DishGroupId = dgm.DishGroupId
-      LEFT JOIN CategoryMaster cat ON dgm.CategoryId = cat.CategoryId
+        tm.TableId, tm.DiningSection, ISNULL(h.entry_status, tm.entry_status) as entry_status, tm.PAYMENT_STATUS, tm.Status,
+        ISNULL(h.IsSelfCollect, 0) as IsSelfCollect, ISNULL(h.IsTentNumber, 0) as IsTentNumber, h.TentNumber
+      FROM RestaurantOrderDetailCur d WITH (NOLOCK)
+      JOIN RestaurantOrderCur h WITH (NOLOCK) ON d.OrderId = h.OrderId 
+      LEFT JOIN DishMaster dish WITH (NOLOCK) ON d.DishId = dish.DishId
+      LEFT JOIN DishGroupMaster dgm WITH (NOLOCK) ON dish.DishGroupId = dgm.DishGroupId
+      LEFT JOIN CategoryMaster cat WITH (NOLOCK) ON dgm.CategoryId = cat.CategoryId
       LEFT JOIN CategoryKitchenType ckt ON dgm.CategoryId = ckt.CategoryId
       LEFT JOIN (
         SELECT *, ROW_NUMBER() OVER(PARTITION BY KitchenTypeValue ORDER BY PrinterId) as rn
@@ -2542,7 +2826,10 @@ router.get("/active-kitchen", async (req, res) => {
         OR (TRY_CAST(h.Tableno AS UNIQUEIDENTIFIER) IS NOT NULL AND tm.TableId = TRY_CAST(h.Tableno AS UNIQUEIDENTIFIER))
         OR (TRY_CAST(h.Tableno AS INT) IS NOT NULL AND TRY_CAST(tm.TableNumber AS INT) = TRY_CAST(h.Tableno AS INT))
       )
-      WHERE (h.isOrderClosed = 0 OR h.isOrderClosed IS NULL)
+      WHERE (
+        (h.isOrderClosed = 0 OR h.isOrderClosed IS NULL)
+        OR (h.entry_status = 'K' AND d.StatusCode IN (1, 2, 3, 5))
+      )
       -- 🚀 Include active items: NEW (1), SENT (2), READY (3), SERVED (4), HOLD (5)
       -- VOIDED items (StatusCode=0) are excluded — they should never appear on KDS or printer
       AND d.StatusCode IN (1,2,3,4,5)
@@ -2572,8 +2859,13 @@ router.get("/active-kitchen", async (req, res) => {
 
         orders[row.orderId] = {
           orderId: row.orderId,
+          entryStatus: row.entry_status ? String(row.entry_status).trim() : null,
           context: {
             orderType: isTakeaway ? "TAKEAWAY" : "DINE_IN",
+            entryStatus: row.entry_status ? String(row.entry_status).trim() : null,
+            isSelfCollect: Boolean(row.IsSelfCollect),
+            isTentNumber: Boolean(row.IsTentNumber),
+            tentNumber: row.TentNumber ? String(row.TentNumber).trim() : null,
             tableId: row.TableId
               ? String(row.TableId)
                 .replace(/^\{|\}$/g, "")
@@ -2645,12 +2937,13 @@ router.get("/active-sessions", async (req, res) => {
         ISNULL(ckt.KitchenTypeCode, '0') as KitchenTypeCode, 
         ISNULL(ISNULL(ckt.KitchenTypeName, cat.CategoryName), 'KITCHEN') as KitchenTypeName,
         pm.PrinterPath as PrinterIP,
-        tm.TableId, tm.DiningSection, tm.entry_status, tm.PAYMENT_STATUS, tm.Status
-      FROM RestaurantOrderDetailCur d 
-      JOIN RestaurantOrderCur h ON d.OrderId = h.OrderId 
-      LEFT JOIN DishMaster dish ON d.DishId = dish.DishId
-      LEFT JOIN DishGroupMaster dgm ON dish.DishGroupId = dgm.DishGroupId
-      LEFT JOIN CategoryMaster cat ON dgm.CategoryId = cat.CategoryId
+        tm.TableId, tm.DiningSection, ISNULL(h.entry_status, tm.entry_status) as entry_status, tm.PAYMENT_STATUS, tm.Status,
+        ISNULL(h.IsSelfCollect, 0) as IsSelfCollect, ISNULL(h.IsTentNumber, 0) as IsTentNumber, h.TentNumber
+      FROM RestaurantOrderDetailCur d WITH (NOLOCK)
+      JOIN RestaurantOrderCur h WITH (NOLOCK) ON d.OrderId = h.OrderId 
+      LEFT JOIN DishMaster dish WITH (NOLOCK) ON d.DishId = dish.DishId
+      LEFT JOIN DishGroupMaster dgm WITH (NOLOCK) ON dish.DishGroupId = dgm.DishGroupId
+      LEFT JOIN CategoryMaster cat WITH (NOLOCK) ON dgm.CategoryId = cat.CategoryId
       LEFT JOIN CategoryKitchenType ckt ON dgm.CategoryId = ckt.CategoryId
       LEFT JOIN (
         SELECT *, ROW_NUMBER() OVER(PARTITION BY KitchenTypeValue ORDER BY PrinterId) as rn
@@ -2687,8 +2980,13 @@ router.get("/active-sessions", async (req, res) => {
 
         orders[row.orderId] = {
           orderId: row.orderId,
+          entryStatus: row.entry_status ? String(row.entry_status).trim() : null,
           context: {
             orderType: isTakeaway ? "TAKEAWAY" : "DINE_IN",
+            entryStatus: row.entry_status ? String(row.entry_status).trim() : null,
+            isSelfCollect: Boolean(row.IsSelfCollect),
+            isTentNumber: Boolean(row.IsTentNumber),
+            tentNumber: row.TentNumber ? String(row.TentNumber).trim() : null,
             tableId: row.TableId
               ? String(row.TableId)
                 .replace(/^\{|\}$/g, "")
@@ -2879,6 +3177,32 @@ router.post("/merge", async (req, res) => {
         });
       }
 
+      // Batch-fetch source TableMaster rows (deduplicated, <= 500 IDs per query)
+      const uniqueSourceIds = Array.from(
+        new Set(
+          sourceTableIds
+            .map((id) => String(id).replace(/^\{|\}$/g, "").trim().toLowerCase())
+            .filter((id) => id && id !== cleanTargetId.toLowerCase()),
+        ),
+      );
+      const sourceTableMap = new Map();
+      const MERGE_LOOKUP_CHUNK = 500;
+      for (let i = 0; i < uniqueSourceIds.length; i += MERGE_LOOKUP_CHUNK) {
+        const idChunk = uniqueSourceIds.slice(i, i + MERGE_LOOKUP_CHUNK);
+        const lookupReq = transaction.request();
+        const paramNames = idChunk.map((id, idx) => {
+          lookupReq.input(`tid_${idx}`, sql.UniqueIdentifier, id);
+          return `@tid_${idx}`;
+        });
+        const lookupRes = await lookupReq.query(
+          `SELECT TableId, TableNumber, CurrentOrderId FROM TableMaster WHERE TableId IN (${paramNames.join(", ")})`,
+        );
+        for (const row of lookupRes.recordset || []) {
+          const normId = String(row.TableId).replace(/^\{|\}$/g, "").trim().toLowerCase();
+          sourceTableMap.set(normId, row);
+        }
+      }
+
       for (const sourceTableId of sourceTableIds) {
         const cleanSourceId = String(sourceTableId)
           .replace(/^\{|\}$/g, "")
@@ -2892,21 +3216,16 @@ router.post("/merge", async (req, res) => {
         }
 
         console.log(`[MERGE LOOP] Processing sourceTableId: ${cleanSourceId}`);
-        const sourceCheck = await transaction
-          .request()
-          .input("tid", sql.UniqueIdentifier, cleanSourceId)
-          .query(
-            "SELECT TableNumber, CurrentOrderId FROM TableMaster WHERE TableId = @tid",
-          );
+        const sourceRow = sourceTableMap.get(cleanSourceId);
 
-        if (sourceCheck.recordset.length === 0) {
+        if (!sourceRow) {
           console.log(
             `[MERGE LOOP ERROR] Source table not found: ${cleanSourceId}`,
           );
           continue;
         }
-        const sourceTableNo = sourceCheck.recordset[0].TableNumber;
-        const sourceOrderIdFromTable = sourceCheck.recordset[0].CurrentOrderId;
+        const sourceTableNo = sourceRow.TableNumber;
+        const sourceOrderIdFromTable = sourceRow.CurrentOrderId;
 
         // 🚀 PRIMARY: Use orderNumber passed from frontend (more reliable – comes directly from active KDS)
         // FALLBACK: Use TableMaster.CurrentOrderId if frontend didn't send it
@@ -3068,6 +3387,32 @@ router.post("/merge", async (req, res) => {
 
       console.log(`[MERGE STEP 5] Committing SQL transaction...`);
       await transaction.commit();
+
+    // Emit live table status update after commit so Category/Table screens update immediately without refresh
+    try {
+      const ioInst = req.app.get("io");
+      if (ioInst && (cleanTid || cleanTableNo)) {
+        const pmUpperEmit = String(paymentMethod || "").trim().toUpperCase();
+        const isYpEmit = pmUpperEmit !== "CASH" && (
+          pmUpperEmit.includes("YEAHPAY") ||
+          pmUpperEmit.includes("PAYNOW") ||
+          pmUpperEmit.includes("CARD") ||
+          pmUpperEmit.includes("WECHAT") ||
+          pmUpperEmit.includes("ALIPAY")
+        );
+        ioInst.emit("table_status_updated", {
+          tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
+          tableNo: cleanTableNo || undefined,
+          status: isTakeaway ? 0 : 1,
+          paymentStatus: isTakeaway ? 0 : 1,
+          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
+          totalAmount: isTakeaway ? 0 : totalAmountVal,
+          currentOrderId: isTakeaway ? null : orderNo,
+          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+        });
+        ioInst.emit("tables_updated");
+      }
+    } catch (_) {}
       console.log(
         `[MERGE STEP 5 SUCCESS] SQL transaction committed successfully.`,
       );
@@ -3340,6 +3685,32 @@ async function settlePaidQROrder(pool, orderNumber, payModeName = 'Yeahpay Payno
       `);
 
     await transaction.commit();
+
+    // Emit live table status update after commit so Category/Table screens update immediately without refresh
+    try {
+      const ioInst = req.app.get("io");
+      if (ioInst && (cleanTid || cleanTableNo)) {
+        const pmUpperEmit = String(paymentMethod || "").trim().toUpperCase();
+        const isYpEmit = pmUpperEmit !== "CASH" && (
+          pmUpperEmit.includes("YEAHPAY") ||
+          pmUpperEmit.includes("PAYNOW") ||
+          pmUpperEmit.includes("CARD") ||
+          pmUpperEmit.includes("WECHAT") ||
+          pmUpperEmit.includes("ALIPAY")
+        );
+        ioInst.emit("table_status_updated", {
+          tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
+          tableNo: cleanTableNo || undefined,
+          status: isTakeaway ? 0 : 1,
+          paymentStatus: isTakeaway ? 0 : 1,
+          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
+          totalAmount: isTakeaway ? 0 : totalAmountVal,
+          currentOrderId: isTakeaway ? null : orderNo,
+          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+        });
+        ioInst.emit("tables_updated");
+      }
+    } catch (_) {}
     console.log(`✅ [settlePaidQROrder] Order ${actualOrderNo} successfully settled with SettlementID: ${settlementId}`);
 
     // 🚀 Trigger hybrid sync to remote cloud DB if online
@@ -3485,7 +3856,10 @@ router.post("/payment-status", async (req, res) => {
   }
 });
 
-router.post("/complete-online-payment", async (req, res) => {
+router.post("/complete-online-payment", async (req, res, next) => {
+  if (req.body?.isKiosk || req.body?.bizOrderId) {
+    return next();
+  }
   try {
     const { orderId, tableNo, tableId, paymentMethod } = req.body;
     const pool = await poolPromise;
@@ -3711,6 +4085,1135 @@ router.get("/:orderId/takeaway-charge", async (req, res) => {
   } catch (err) {
     console.error("❌ takeaway-charge GET Error:", err.message);
     res.status(500).json({ error: err.message });
+  }
+});
+
+// ==========================================
+// 🍔 KIOSK SESSION & CUSTOMER ROUTES (Local SQL via getPool)
+// ==========================================
+
+async function findAvailableKioskTable(poolOrTx, isTakeaway = false) {
+  if (isTakeaway) {
+    const query = `
+      SELECT TOP 1
+        tm.TableId,
+        tm.TableNumber AS TableNo,
+        tm.DiningSection
+      FROM TableMaster tm WITH (UPDLOCK, ROWLOCK, HOLDLOCK)
+      WHERE (tm.DiningSection = '4' OR tm.TableNumber LIKE 'TW%' OR tm.IstakeAway = 1)
+        AND (
+          (ISNULL(tm.Status, 0) = 0 AND tm.CurrentOrderId IS NULL)
+          OR (
+            tm.Status = 1
+            AND tm.entry_status IN ('q', 'K')
+            AND DATEDIFF(MINUTE, ISNULL(tm.StartTime, tm.ModifiedOn), GETDATE()) >= 15
+            AND NOT EXISTS (
+              SELECT 1 FROM RestaurantOrderCur roc WITH (NOLOCK)
+              WHERE (roc.Tableno = tm.TableNumber OR roc.OrderNumber = tm.CurrentOrderId)
+                AND (roc.isOrderClosed = 0 OR roc.isOrderClosed IS NULL)
+            )
+          )
+        )
+      ORDER BY
+      CASE WHEN tm.TableNumber LIKE 'TW%' THEN 0 ELSE 1 END ASC,
+      CASE
+        WHEN tm.TableNumber LIKE 'TW%' AND ISNUMERIC(SUBSTRING(tm.TableNumber, 3, 20)) = 1
+          THEN CAST(SUBSTRING(tm.TableNumber, 3, 20) AS INT)
+        WHEN ISNUMERIC(tm.TableNumber) = 1 THEN CAST(tm.TableNumber AS INT)
+        WHEN tm.TableNumber LIKE 'D%' AND ISNUMERIC(SUBSTRING(tm.TableNumber, 2, 20)) = 1
+          THEN CAST(SUBSTRING(tm.TableNumber, 2, 20) AS INT)
+        ELSE 99999
+      END ASC,
+      tm.TableNumber ASC;
+    `;
+    const res = await poolOrTx.request().query(query);
+    if (res.recordset && res.recordset.length > 0 && res.recordset[0].TableId) {
+      return {
+        tableId: res.recordset[0].TableId,
+        tableNo: res.recordset[0].TableNo,
+        section: res.recordset[0].DiningSection || "4",
+      };
+    }
+    return null;
+  }
+
+  const dineInQuery = `
+    SELECT TOP 1
+      tm.TableId,
+      tm.TableNumber AS TableNo,
+      tm.DiningSection
+    FROM TableMaster tm WITH (UPDLOCK, ROWLOCK, HOLDLOCK)
+    WHERE tm.DiningSection = '3'
+      AND (
+        (ISNULL(tm.Status, 0) = 0 AND tm.CurrentOrderId IS NULL)
+        OR (
+          tm.Status = 1
+          AND tm.entry_status IN ('q', 'K')
+          AND DATEDIFF(MINUTE, ISNULL(tm.StartTime, tm.ModifiedOn), GETDATE()) >= 15
+          AND NOT EXISTS (
+            SELECT 1 FROM RestaurantOrderCur roc WITH (NOLOCK)
+            WHERE (roc.Tableno = tm.TableNumber OR roc.OrderNumber = tm.CurrentOrderId)
+              AND (roc.isOrderClosed = 0 OR roc.isOrderClosed IS NULL)
+          )
+        )
+      )
+    ORDER BY
+      CASE
+        WHEN ISNUMERIC(tm.TableNumber) = 1 THEN CAST(tm.TableNumber AS INT)
+        WHEN tm.TableNumber LIKE 'D%' AND ISNUMERIC(SUBSTRING(tm.TableNumber, 2, 20)) = 1
+          THEN CAST(SUBSTRING(tm.TableNumber, 2, 20) AS INT)
+        ELSE 99999
+      END ASC,
+      tm.TableNumber ASC;
+  `;
+  const res = await poolOrTx.request().query(dineInQuery);
+  if (res.recordset && res.recordset.length > 0 && res.recordset[0].TableId) {
+    return {
+      tableId: res.recordset[0].TableId,
+      tableNo: res.recordset[0].TableNo,
+      section: res.recordset[0].DiningSection || "3",
+    };
+  }
+  return null;
+}
+
+router.post("/kiosk/start", async (req, res) => {
+  try {
+    let { tableId, tableNo, orderType } = req.body || {};
+    const pool = await poolPromise;
+    const isTakeaway = Boolean(orderType && String(orderType).toUpperCase().includes("TAKEAWAY"));
+
+    if (tableId) {
+      const check = await pool.request()
+        .input("tid", sql.UniqueIdentifier, toGuidOrNull(tableId))
+        .query("SELECT TableId, TableNumber, DiningSection FROM TableMaster WHERE TableId = @tid");
+      if (check.recordset.length > 0) {
+        const row = check.recordset[0];
+        tableNo = row.TableNumber;
+        if (!isTakeaway && String(row.DiningSection) !== "3") {
+          return res.status(400).json({ success: false, error: "Selected table does not belong to DiningSection 3." });
+        }
+      }
+    } else if (!tableNo || tableNo === "DINE_IN" || tableNo === "TAKEAWAY") {
+      let found = null;
+      let attempts = 0;
+      const tempOrderNo = await getOrGenerateOrderId(req, isTakeaway ? "TAKEAWAY" : "DINE_IN");
+      while (!found && attempts < 5) {
+        attempts++;
+        const candidate = await findAvailableKioskTable(pool, isTakeaway);
+        if (!candidate || !candidate.tableId) break;
+        const claimResult = await pool.request()
+          .input("tid", sql.UniqueIdentifier, candidate.tableId)
+          .input("orderNumber", sql.NVarChar(50), tempOrderNo)
+          .query(`
+            UPDATE TableMaster
+            SET Status = 1,
+                CurrentOrderId = @orderNumber,
+                entry_status = 'K',
+                TotalAmount = 0,
+                StartTime = GETDATE(),
+                PAYMENT_STATUS = 0,
+                ModifiedOn = GETDATE()
+            WHERE TableId = @tid
+              AND (ISNULL(Status, 0) = 0 OR (entry_status IN ('q', 'K') AND DATEDIFF(MINUTE, ISNULL(StartTime, ModifiedOn), GETDATE()) >= 15));
+          `);
+        if (claimResult.rowsAffected && claimResult.rowsAffected[0] > 0) {
+          found = candidate;
+          tableId = candidate.tableId;
+          tableNo = candidate.tableNo;
+          break;
+        }
+      }
+      if (!found) {
+        return res.status(400).json({
+          success: false,
+          error: isTakeaway
+            ? "All Takeaway tables are currently occupied. Please wait a moment."
+            : "All Dine-In tables in DiningSection 3 are currently occupied.",
+        });
+      }
+    }
+
+    const finalTableNo = tableNo || (isTakeaway ? "TAKEAWAY" : "DINE_IN");
+    let orderNumber;
+    try {
+      const activeOrg = await getActiveOrganization(pool);
+      const currentBizId = activeOrg.businessUnitId;
+      const datePrefix = getSingaporeDateString();
+      const todayStr = `${datePrefix.slice(0, 4)}-${datePrefix.slice(4, 6)}-${datePrefix.slice(6, 8)}`;
+      const seqResult = await pool.request()
+        .input("RestId", sql.UniqueIdentifier, String(currentBizId))
+        .input("Today", sql.Date, todayStr)
+        .query(`
+          BEGIN TRANSACTION;
+          IF NOT EXISTS (SELECT 1 FROM OrderSequences WITH (UPDLOCK, HOLDLOCK) WHERE RestaurantId = @RestId AND SequenceDate = @Today)
+          BEGIN
+            INSERT INTO OrderSequences (RestaurantId, SequenceDate, LastNumber) VALUES (@RestId, @Today, 0);
+          END
+          UPDATE OrderSequences SET LastNumber = LastNumber + 1 OUTPUT INSERTED.LastNumber
+          WHERE RestaurantId = @RestId AND SequenceDate = @Today;
+          ${txEnd}
+        `);
+      const dailySequence = seqResult.recordset[0]?.LastNumber || 1;
+      orderNumber = `${datePrefix}-${String(dailySequence).padStart(4, "0")}`;
+    } catch (_) {
+      orderNumber = await getOrGenerateOrderId(req, isTakeaway ? "TAKEAWAY" : "DINE_IN");
+    }
+
+    if (tableId) {
+      const cleanGuid = toGuidOrNull(tableId);
+      if (cleanGuid) {
+        await pool.request()
+          .input("tid", sql.UniqueIdentifier, cleanGuid)
+          .input("orderNumber", sql.NVarChar(50), orderNumber)
+          .input("tableNo", sql.VarChar(50), finalTableNo)
+          .query(`
+            UPDATE TableMaster
+            SET Status = 1, CurrentOrderId = @orderNumber, entry_status = 'K', TotalAmount = 0,
+                StartTime = ISNULL(StartTime, GETDATE()), PAYMENT_STATUS = 0, ModifiedOn = GETDATE()
+            WHERE TableId = @tid;
+            DELETE FROM CartItems WHERE CartId = CAST(@tid AS NVARCHAR(128)) OR CartId = @tableNo;
+          `);
+        const io = req.app.get("io");
+        if (io) {
+          const cleanTid = String(tableId).replace(/^\{|\}$/g, "").trim().toLowerCase();
+          io.emit("table_status_updated", {
+            tableId: cleanTid, rawTableId: cleanGuid, tableNo: finalTableNo,
+            section: isTakeaway ? "TAKEAWAY" : "SECTION_3", status: 1, paymentStatus: 0,
+            totalAmount: 0, currentOrderId: orderNumber, entryStatus: "K",
+          });
+          io.emit("tables_updated");
+        }
+      }
+    }
+
+    res.json({ success: true, orderNumber, tableId: tableId || null, tableNo: finalTableNo });
+  } catch (err) {
+    console.error("[Kiosk] /kiosk/start ERROR:", err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+const cancelKioskSessionHandler = async (req, res) => {
+  try {
+    let { tableId, tableNo, orderNumber } = req.body || {};
+    const pool = await poolPromise;
+    let cleanGuid = toGuidOrNull(tableId);
+    let resolvedTableNo = tableNo ? String(tableNo).trim() : null;
+    let resolvedSection = "3";
+
+    if (!cleanGuid && resolvedTableNo) {
+      const tblRes = await pool.request().input("tblNo", sql.VarChar(50), resolvedTableNo)
+        .query("SELECT TableId, TableNumber, DiningSection FROM TableMaster WHERE RTRIM(LTRIM(TableNumber)) = RTRIM(LTRIM(@tblNo))");
+      if (tblRes.recordset.length > 0) {
+        cleanGuid = tblRes.recordset[0].TableId;
+        resolvedTableNo = tblRes.recordset[0].TableNumber;
+        resolvedSection = String(tblRes.recordset[0].DiningSection || "3");
+      }
+    } else if (!cleanGuid && orderNumber) {
+      const tblRes = await pool.request().input("ordNo", sql.NVarChar(50), String(orderNumber).trim())
+        .query("SELECT TableId, TableNumber, DiningSection FROM TableMaster WHERE CurrentOrderId = @ordNo");
+      if (tblRes.recordset.length > 0) {
+        cleanGuid = tblRes.recordset[0].TableId;
+        resolvedTableNo = tblRes.recordset[0].TableNumber;
+        resolvedSection = String(tblRes.recordset[0].DiningSection || "3");
+      }
+    } else if (cleanGuid) {
+      const tblRes = await pool.request().input("tid", sql.UniqueIdentifier, cleanGuid)
+        .query("SELECT TableNumber, DiningSection FROM TableMaster WHERE TableId = @tid");
+      if (tblRes.recordset.length > 0) {
+        resolvedTableNo = tblRes.recordset[0].TableNumber;
+        resolvedSection = String(tblRes.recordset[0].DiningSection || "3");
+      }
+    }
+
+    if (!cleanGuid && !resolvedTableNo) {
+      return res.json({ success: true, message: "No active session or table to release" });
+    }
+
+    const activeOrderCheck = await pool.request()
+      .input("tblNo", sql.VarChar(50), resolvedTableNo || "")
+      .input("ordNo", sql.NVarChar(50), orderNumber || "")
+      .query(`
+        SELECT COUNT(1) AS ItemCount
+        FROM RestaurantOrderDetailCur rodc
+        INNER JOIN RestaurantOrderCur roc ON rodc.OrderId = roc.OrderId
+        WHERE (roc.OrderNumber = @ordNo OR RTRIM(LTRIM(roc.Tableno)) = RTRIM(LTRIM(@tblNo)))
+          AND (roc.isOrderClosed = 0 OR roc.isOrderClosed IS NULL)
+          AND roc.StatusCode NOT IN (0, 4)
+      `);
+    if ((activeOrderCheck.recordset[0]?.ItemCount || 0) > 0) {
+      return res.json({ success: false, message: "Cannot release table: active order with items exists" });
+    }
+
+    const releaseReq = pool.request();
+    if (cleanGuid) releaseReq.input("tid", sql.UniqueIdentifier, cleanGuid);
+    releaseReq.input("tblNo", sql.VarChar(50), resolvedTableNo || "");
+    await releaseReq.query(`
+      UPDATE TableMaster
+      SET Status = 0, CurrentOrderId = NULL, entry_status = NULL, TotalAmount = 0,
+          StartTime = NULL, PAYMENT_STATUS = 0, CustomerName = NULL, Pax = NULL,
+          LockedByName = NULL, ModifiedOn = GETDATE()
+      WHERE (${cleanGuid ? "TableId = @tid" : "1=0"} OR RTRIM(LTRIM(TableNumber)) = RTRIM(LTRIM(@tblNo)))
+        AND (ISNULL(TotalAmount, 0) = 0 OR entry_status = 'K');
+    `);
+
+    const io = req.app.get("io");
+    if (io) {
+      const cleanTid = cleanGuid ? String(cleanGuid).replace(/^\{|\}$/g, "").trim().toLowerCase() : "";
+      const secStr = resolvedSection === "4" ? "TAKEAWAY" : `SECTION_${resolvedSection}`;
+      io.emit("table_status_updated", {
+        tableId: cleanTid, rawTableId: cleanGuid, tableNo: resolvedTableNo,
+        section: secStr, status: 0, paymentStatus: 0, totalAmount: 0,
+        currentOrderId: null, entryStatus: null,
+      });
+      io.emit("tables_updated");
+    }
+
+    res.json({ success: true, released: true, tableNo: resolvedTableNo });
+  } catch (err) {
+    console.error("[Kiosk] /kiosk/cancel-session ERROR:", err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+};
+
+router.post("/kiosk/cancel-session", cancelKioskSessionHandler);
+router.post("/kiosk/release-table", cancelKioskSessionHandler);
+
+router.get("/kiosk/customer/:carNumber", async (req, res) => {
+  try {
+    const { carNumber } = req.params;
+    const pool = await poolPromise;
+    const result = await pool.request()
+      .input("CarNumber", sql.NVarChar(50), (carNumber || "").trim())
+      .query(`
+        SELECT TOP 1 CustomerVehicleId, CustomerName, CarNumber, MobileNumber, VehicleType, DefaultDishId
+        FROM dbo.kioskCustomer
+        WHERE CarNumber = @CarNumber AND IsActive = 1
+      `);
+    if (result.recordset.length === 0) {
+      return res.json({ success: true, exists: false, customer: null });
+    }
+    return res.json({ success: true, exists: true, customer: result.recordset[0] });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: "Unable to search customer." });
+  }
+});
+
+router.get("/kiosk/customers", async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    const result = await pool.request().query(`
+      SELECT CustomerVehicleId, CustomerName, CarNumber, MobileNumber, VehicleType, DefaultDishId
+      FROM dbo.kioskCustomer
+      WHERE IsActive = 1
+      ORDER BY CreatedOn DESC
+    `);
+    return res.json({ success: true, customers: result.recordset || [] });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: "Unable to load customers." });
+  }
+});
+
+router.post("/kiosk/customer/save", async (req, res) => {
+  try {
+    const { customerVehicleId, carNumber, customerName, defaultDishId, mobileNumber, vehicleType } = req.body || {};
+    if (!carNumber || !carNumber.trim()) {
+      return res.status(400).json({ success: false, error: "carNumber is required" });
+    }
+    const pool = await poolPromise;
+    const cleanCar = carNumber.trim();
+    const cleanName = customerName ? customerName.trim() : cleanCar;
+    const dishGuid = defaultDishId ? String(defaultDishId).replace(/^\{|\}$/g, "").trim() : null;
+    let existingId = customerVehicleId ? String(customerVehicleId).replace(/^\{|\}$/g, "").trim() : null;
+
+    if (!existingId) {
+      const checkRes = await pool.request()
+        .input("car", sql.NVarChar(50), cleanCar)
+        .query("SELECT TOP 1 CustomerVehicleId FROM dbo.kioskCustomer WHERE CarNumber = @car");
+      if (checkRes.recordset.length > 0) {
+        existingId = checkRes.recordset[0].CustomerVehicleId;
+      }
+    }
+
+    if (existingId) {
+      await pool.request()
+        .input("id", sql.UniqueIdentifier, existingId)
+        .input("car", sql.NVarChar(50), cleanCar)
+        .input("name", sql.NVarChar(255), cleanName)
+        .input("dishId", dishGuid ? sql.UniqueIdentifier : sql.NVarChar, dishGuid)
+        .input("mobile", sql.NVarChar(50), mobileNumber || null)
+        .input("type", sql.NVarChar(50), vehicleType || null)
+        .query(`
+          UPDATE dbo.kioskCustomer
+          SET CarNumber = @car, CustomerName = @name, DefaultDishId = @dishId,
+              MobileNumber = COALESCE(@mobile, MobileNumber), VehicleType = COALESCE(@type, VehicleType),
+              IsActive = 1, UpdatedOn = GETDATE()
+          WHERE CustomerVehicleId = @id
+        `);
+      return res.json({ success: true, customerVehicleId: existingId, updated: true });
+    } else {
+      const newId = crypto.randomUUID();
+      await pool.request()
+        .input("id", sql.UniqueIdentifier, newId)
+        .input("car", sql.NVarChar(50), cleanCar)
+        .input("name", sql.NVarChar(255), cleanName)
+        .input("dishId", dishGuid ? sql.UniqueIdentifier : sql.NVarChar, dishGuid)
+        .input("mobile", sql.NVarChar(50), mobileNumber || null)
+        .input("type", sql.NVarChar(50), vehicleType || null)
+        .query(`
+          INSERT INTO dbo.kioskCustomer (
+            CustomerVehicleId, CustomerName, CarNumber, MobileNumber, VehicleType, DefaultDishId, IsActive, CreatedOn
+          ) VALUES (
+            @id, @name, @car, @mobile, @type, @dishId, 1, GETDATE()
+          )
+        `);
+      return res.json({ success: true, customerVehicleId: newId, created: true });
+    }
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message || "Unable to save customer." });
+  }
+});
+
+router.post("/kiosk/update-tent-number", async (req, res) => {
+  const pool = await poolPromise;
+  const transaction = new sql.Transaction(pool);
+  try {
+    const { orderId, currentTableId, newTableNo } = req.body || {};
+    const cleanNewTable = String(newTableNo || "").trim();
+    const cleanOrderId = String(orderId || "").trim();
+    const cleanCurrentTableId = currentTableId ? String(currentTableId).replace(/^\{|\}$/g, "").trim() : null;
+
+    if (!cleanNewTable) {
+      return res.status(400).json({ success: false, error: "Please enter a valid tent number." });
+    }
+
+    await transaction.begin();
+    const existingTableRes = await transaction.request()
+      .input("newTable", sql.VarChar(50), cleanNewTable)
+      .query(`
+        SELECT TOP 1 TableId, TableNumber, ISNULL(Status, 0) AS Status, CurrentOrderId, DiningSection
+        FROM TableMaster WITH (UPDLOCK, HOLDLOCK)
+        WHERE LTRIM(RTRIM(TableNumber)) = LTRIM(RTRIM(@newTable)) AND DiningSection = '3'
+      `);
+
+    let targetTableId = null;
+    if (existingTableRes.recordset.length > 0) {
+      const existingRecord = existingTableRes.recordset[0];
+      const existingOid = existingRecord.CurrentOrderId ? String(existingRecord.CurrentOrderId).trim() : null;
+      if (Number(existingRecord.Status) === 1 && existingOid && existingOid !== cleanOrderId) {
+        await transaction.rollback();
+        return res.status(409).json({
+          success: false,
+          error: `Tent number ${cleanNewTable} is currently occupied.`,
+        });
+      }
+
+      targetTableId = existingRecord.TableId;
+      if (cleanCurrentTableId && String(cleanCurrentTableId).toLowerCase() !== String(targetTableId).toLowerCase()) {
+        const oldGuid = toGuidOrNull(cleanCurrentTableId);
+        if (oldGuid) {
+          await transaction.request()
+            .input("oldTid", sql.UniqueIdentifier, oldGuid)
+            .input("oid", sql.NVarChar(50), cleanOrderId || "")
+            .query(`
+              UPDATE TableMaster
+              SET Status = 0, entry_status = NULL, PAYMENT_STATUS = 0, CurrentOrderId = NULL,
+                  TotalAmount = 0, StartTime = NULL, ModifiedOn = GETDATE()
+              WHERE TableId = @oldTid AND (CurrentOrderId = @oid OR CurrentOrderId IS NULL)
+            `);
+        }
+      }
+      const targetGuid = toGuidOrNull(targetTableId);
+      if (targetGuid) {
+        await transaction.request()
+          .input("targetTid", sql.UniqueIdentifier, targetGuid)
+          .input("oid", sql.NVarChar(50), cleanOrderId || null)
+          .query(`
+            UPDATE TableMaster
+            SET Status = 1, CurrentOrderId = @oid, entry_status = 'K',
+                StartTime = ISNULL(StartTime, GETDATE()), ModifiedOn = GETDATE()
+            WHERE TableId = @targetTid
+          `);
+      }
+    } else if (cleanCurrentTableId) {
+      const targetGuid = toGuidOrNull(cleanCurrentTableId);
+      if (!targetGuid) {
+        await transaction.rollback();
+        return res.status(400).json({ success: false, error: "Invalid current table ID." });
+      }
+      const curCheck = await transaction.request()
+        .input("targetTid", sql.UniqueIdentifier, targetGuid)
+        .query(`
+          SELECT TOP 1 TableId, CurrentOrderId
+          FROM TableMaster WITH (UPDLOCK, HOLDLOCK)
+          WHERE TableId = @targetTid
+        `);
+      const curRow = curCheck.recordset[0];
+      const curOid = curRow?.CurrentOrderId ? String(curRow.CurrentOrderId).trim() : null;
+      if (!curRow || (curOid && curOid !== cleanOrderId)) {
+        await transaction.rollback();
+        return res.status(409).json({
+          success: false,
+          error: "Current table is not owned by this order.",
+        });
+      }
+      targetTableId = cleanCurrentTableId;
+      await transaction.request()
+        .input("targetTid", sql.UniqueIdentifier, targetGuid)
+        .input("newTable", sql.VarChar(50), cleanNewTable)
+        .input("oid", sql.NVarChar(50), cleanOrderId || null)
+        .query(`
+          UPDATE TableMaster
+          SET TableNumber = @newTable, Status = 1, CurrentOrderId = @oid, entry_status = 'K',
+              StartTime = ISNULL(StartTime, GETDATE()), ModifiedOn = GETDATE()
+          WHERE TableId = @targetTid AND (CurrentOrderId = @oid OR CurrentOrderId IS NULL)
+        `);
+    }
+
+    if (cleanOrderId) {
+      await transaction.request()
+        .input("newTable", sql.VarChar(20), cleanNewTable)
+        .input("oid", sql.NVarChar(50), cleanOrderId)
+        .query(`
+          UPDATE RestaurantOrderCur
+          SET Tableno = LTRIM(RTRIM(@newTable)), TentNumber = LTRIM(RTRIM(@newTable)),
+              IsTentNumber = 1, IsSelfCollect = 0, entry_status = 'K', ModifiedOn = GETDATE()
+          WHERE OrderNumber = @oid
+        `);
+    }
+
+    await transaction.commit();
+
+    // Emit live table status update after commit so Category/Table screens update immediately without refresh
+    try {
+      const ioInst = req.app.get("io");
+      if (ioInst && (cleanTid || cleanTableNo)) {
+        const pmUpperEmit = String(paymentMethod || "").trim().toUpperCase();
+        const isYpEmit = pmUpperEmit !== "CASH" && (
+          pmUpperEmit.includes("YEAHPAY") ||
+          pmUpperEmit.includes("PAYNOW") ||
+          pmUpperEmit.includes("CARD") ||
+          pmUpperEmit.includes("WECHAT") ||
+          pmUpperEmit.includes("ALIPAY")
+        );
+        ioInst.emit("table_status_updated", {
+          tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
+          tableNo: cleanTableNo || undefined,
+          status: isTakeaway ? 0 : 1,
+          paymentStatus: isTakeaway ? 0 : 1,
+          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
+          totalAmount: isTakeaway ? 0 : totalAmountVal,
+          currentOrderId: isTakeaway ? null : orderNo,
+          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+        });
+        ioInst.emit("tables_updated");
+      }
+    } catch (_) {}
+
+    const io = req.app.get("io");
+    const resolvedTid = String(targetTableId || cleanCurrentTableId || "").replace(/^\{|\}$/g, "").trim().toLowerCase();
+    if (io) {
+      io.emit("table_status_updated", {
+        tableId: resolvedTid || null,
+        tableNo: cleanNewTable,
+        status: 1,
+        currentOrderId: cleanOrderId || null,
+        entryStatus: "K",
+      });
+      io.emit("tables_updated", {
+        tableId: resolvedTid || null,
+        tableNo: cleanNewTable,
+      });
+    }
+
+    return res.json({
+      success: true,
+      tableNo: cleanNewTable,
+      tableNumber: cleanNewTable,
+      tableId: targetTableId || cleanCurrentTableId || null,
+      diningSection: "3",
+      status: 1,
+      currentOrderId: cleanOrderId || null,
+      message: `Table number successfully updated to ${cleanNewTable}`,
+    });
+  } catch (err) {
+    if (transaction._isStarted) {
+      try { await transaction.rollback(); } catch (_) {}
+    }
+    console.error("[Kiosk] /kiosk/update-tent-number ERROR:", err.message);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.get("/cart/kiosk/:orderId", async (req, res) => {
+  try {
+    const rawOrderId = req.params.orderId || "";
+    if (!rawOrderId || rawOrderId === "null" || rawOrderId === "undefined") {
+      return res.json({ items: [], currentOrderId: null, discountAmount: 0, discountRemarks: null });
+    }
+    const cleanOrderId = String(rawOrderId).split(":")[0].trim();
+    const pool = await poolPromise;
+
+    const orderHeaderRes = await pool.request()
+      .input("oid", sql.NVarChar(100), cleanOrderId)
+      .query(`
+        SELECT TOP 1 DiscountAmount, DiscountRemarks, OrderId, OrderNumber
+        FROM RestaurantOrderCur
+        WHERE (OrderNumber = @oid OR CONVERT(varchar(50), OrderId) = @oid)
+          AND (isOrderClosed = 0 OR isOrderClosed IS NULL)
+          AND (PAYMENT_STATUS = 0 OR PAYMENT_STATUS IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM SettlementHeader sh WHERE sh.BillNo = RestaurantOrderCur.OrderNumber OR sh.BillNo = @oid)
+      `);
+    const ordHeader = orderHeaderRes.recordset[0] || null;
+    if (!ordHeader) {
+      return res.json({ items: [], currentOrderId: cleanOrderId, discountAmount: 0, discountRemarks: null });
+    }
+
+    const itemsResult = await pool.request()
+      .input("oid", sql.NVarChar(100), cleanOrderId)
+      .query(`
+        SELECT
+          d.OrderDetailId as lineItemId, d.OrderDetailId, d.DishId as id, d.DishId,
+          d.Quantity as qty, d.Quantity, d.PricePerUnit as price, d.PricePerUnit,
+          ISNULL(dish.Name, d.DishName) as name, ISNULL(dish.Name, d.DishName) as Name,
+          ISNULL(dish.isServiceCharge, 1) AS isServiceCharge,
+          ISNULL(dish.TakeawayCharge, 0) AS takeawayCharge, ISNULL(dish.TakeawayCharge, 0) AS TakeawayCharge,
+          d.ModifiersJSON, d.ComboDetailsJSON, d.Remarks as note, d.Remarks, d.Description,
+          d.DiscountAmount, d.DiscountType, d.PROMO_AMOUNT, d.isTakeAway as isTakeaway,
+          CASE WHEN CONVERT(varchar(50), d.DishId) LIKE '00000000-0000-0000-%' OR d.Remarks LIKE '%Promotion%'
+            OR d.Description LIKE '%Promotion%' OR d.DiscountType IN ('Combo', 'BOGO', 'Flat', 'Percentage') THEN 1 ELSE 0 END AS isPromotionalItem,
+          CASE d.StatusCode WHEN 1 THEN 'NEW' WHEN 2 THEN 'SENT' WHEN 3 THEN 'READY' WHEN 4 THEN 'SERVED' WHEN 5 THEN 'HOLD' WHEN 0 THEN 'VOIDED' ELSE 'SENT' END as status
+        FROM RestaurantOrderDetailCur d
+        JOIN RestaurantOrderCur h ON d.OrderId = h.OrderId
+        LEFT JOIN DishMaster dish ON d.DishId = dish.DishId
+        WHERE (h.OrderNumber = @oid OR d.OrderNumber = @oid OR CONVERT(varchar(50), h.OrderId) = @oid)
+          AND (h.isOrderClosed = 0 OR h.isOrderClosed IS NULL)
+          AND (h.PAYMENT_STATUS = 0 OR h.PAYMENT_STATUS IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM SettlementHeader sh WHERE sh.BillNo = h.OrderNumber OR sh.BillNo = @oid)
+          AND d.StatusCode <> 0
+      `);
+
+    return res.json({
+      items: itemsResult.recordset || [],
+      currentOrderId: ordHeader.OrderNumber || cleanOrderId,
+      discountAmount: Number(ordHeader.DiscountAmount) || 0,
+      discountRemarks: ordHeader.DiscountRemarks || null,
+    });
+  } catch (err) {
+    console.error("[Kiosk] /cart/kiosk/:orderId ERROR:", err.message);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+router.get("/order-items/:orderId", async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const pool = await poolPromise;
+    const isGuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId);
+
+    const result = await pool.request()
+      .input("orderNo", sql.NVarChar(50), orderId)
+      .input("orderGuid", sql.UniqueIdentifier, isGuid ? orderId : null)
+      .query(`
+        SELECT d.OrderDetailId, d.DishId, d.DishName, d.Description, d.Quantity,
+               d.PricePerUnit, d.ActualAmount, d.TotalDetailLineAmount, d.StatusCode,
+               d.ComboDetailsJSON, d.ModifiersJSON
+        FROM RestaurantOrderDetailCur d
+        WHERE (d.OrderNumber = @orderNo OR (@orderGuid IS NOT NULL AND d.OrderId = @orderGuid)
+               OR RIGHT(RTRIM(LTRIM(d.OrderNumber)), 4) = @orderNo OR d.OrderNumber LIKE '%' + @orderNo)
+          AND d.StatusCode NOT IN (0)
+        UNION ALL
+        SELECT rd.OrderDetailId, rd.DishId, rd.DishName, rd.Description, rd.Quantity,
+               rd.PricePerUnit, rd.ActualAmount, rd.TotalDetailLineAmount, rd.StatusCode,
+               NULL AS ComboDetailsJSON, NULL AS ModifiersJSON
+        FROM RestaurantOrderDetail rd
+        WHERE rd.OrderId IN (
+          SELECT OrderId FROM RestaurantOrder WHERE OrderNumber = @orderNo OR (@orderGuid IS NOT NULL AND OrderId = @orderGuid)
+        )
+          AND rd.StatusCode NOT IN (0)
+      `);
+
+    return res.json({ success: true, items: result.recordset || [] });
+  } catch (err) {
+    console.error("[Kiosk] /order-items/:orderId ERROR:", err.message);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+router.post("/complete-online-payment", async (req, res) => {
+  const pool = await poolPromise;
+  const transaction = new sql.Transaction(pool);
+  try {
+    const {
+      orderId,
+      tableNo,
+      tableId,
+      isSelfCollect,
+      isTentNumber,
+      tentNumber,
+      kioskOrderType,
+      totalAmount,
+      paymentMethod,
+      extraCharge,
+      isKiosk,
+      discountAmount,
+      discountRemarks,
+      bizOrderId,
+      referenceNo,
+      paymentStatus,
+    } = req.body || {};
+
+    const orderNo = String(orderId || "").trim();
+    if (!orderNo) {
+      return res.status(400).json({ success: false, error: "orderId is required" });
+    }
+
+    // Reject non-final payment statuses explicitly
+    if (paymentStatus !== undefined && [1, -1, 3].includes(Number(paymentStatus))) {
+      return res.status(400).json({
+        success: false,
+        error: `Cannot settle order with non-final payment status: ${paymentStatus}`,
+      });
+    }
+
+    // 1. Trusted YeahPay provider verification when bizOrderId is supplied
+    const pmUpper = String(paymentMethod || "").trim().toUpperCase();
+    if (pmUpper.includes("YEAHPAY") && bizOrderId) {
+      const pmRes = await pool.request()
+        .input("pmName", sql.NVarChar(100), pmUpper)
+        .query(`
+          SELECT TOP 1 DeviceSN, DeviceSalt
+          FROM dbo.Paymode
+          WHERE YeahPayEnabled = 1 AND ISNULL(Active, 1) = 1
+            AND UPPER(LTRIM(RTRIM(PayMode))) = @pmName
+            AND DeviceSN IS NOT NULL
+        `);
+      const pmRow = pmRes.recordset[0];
+      if (!pmRow || !pmRow.DeviceSN || !pmRow.DeviceSalt) {
+        return res.status(400).json({ success: false, error: `YeahPay credentials not configured for ${paymentMethod}` });
+      }
+      const YeahPayService = require("../services/yeahpay.service");
+      const yeahpayService = new YeahPayService();
+      const queryRes = await yeahpayService.queryOrder({
+        bizOrderId: String(bizOrderId).trim(),
+        deviceSn: pmRow.DeviceSN,
+        salt: pmRow.DeviceSalt,
+        appId: process.env.APP_ID || "bin38m42efz4ta6f",
+      });
+      if (!queryRes.success || queryRes.pending) {
+        return res.status(400).json({
+          success: false,
+          pending: !!queryRes.pending,
+          error: queryRes.msg || "YeahPay transaction not confirmed as paid",
+        });
+      }
+
+      const scanResp = queryRes.data?.tradeScanPaymentResponse;
+      const cardResp = queryRes.data?.tradeCardResponse;
+      const rawPaidAmount = scanResp?.amount ?? cardResp?.amount ?? queryRes.data?.amount;
+      const expectedCents = Math.round((parseFloat(totalAmount) || 0) * 100);
+      const paidCents = Math.round(parseFloat(rawPaidAmount) * 100);
+      if (rawPaidAmount === undefined || rawPaidAmount === null || !Number.isFinite(paidCents) || paidCents !== expectedCents) {
+        return res.status(400).json({
+          success: false,
+          error: "YeahPay confirmed amount does not match order total",
+        });
+      }
+
+      const providerRef = cardResp?.referenceNo || scanResp?.orderId || null;
+      if (referenceNo && providerRef && String(referenceNo).trim() !== String(providerRef).trim()) {
+        return res.status(400).json({
+          success: false,
+          error: "YeahPay transaction reference mismatch",
+        });
+      }
+    }
+
+    const parsedTotal = parseFloat(totalAmount) || 0;
+    const isTakeaway = Boolean(
+      (kioskOrderType && String(kioskOrderType).toUpperCase().includes("TAKEAWAY")) ||
+      String(tableNo || "").toUpperCase() === "TAKEAWAY"
+    );
+
+    await transaction.begin();
+
+    // 2. Concurrent duplicate protection inside transaction (UPDLOCK, HOLDLOCK)
+    const existingSettle = await transaction.request()
+      .input("billNo", sql.NVarChar(50), orderNo)
+      .query("SELECT TOP 1 SettlementID, BillNo FROM SettlementHeader WITH (UPDLOCK, HOLDLOCK) WHERE BillNo = @billNo");
+    if (existingSettle.recordset.length > 0) {
+      await transaction.rollback();
+      return res.json({
+        success: true,
+        alreadySettled: true,
+        settlementId: existingSettle.recordset[0].SettlementID,
+        billNo: existingSettle.recordset[0].BillNo,
+      });
+    }
+
+    // 2b. Persist Kiosk cart items & modifiers into RestaurantOrderCur/DetailCur/ModifierDetailCur if not already saved
+    if (Array.isArray(req.body.cart) && req.body.cart.length > 0) {
+      await syncToProfessionalTables(
+        transaction,
+        tableId || tableNo,
+        orderNo,
+        req.body.cart,
+        "KIOSK",
+        new Date().toISOString().split("T")[0],
+        true,
+        parseFloat(discountAmount) || 0,
+        discountRemarks || null,
+        null,
+        null,
+      );
+    }
+
+    // 2c. Update RestaurantOrderCur (Takeaway -> closed; Dine-In -> OPEN/SENT to KDS)
+    await transaction.request()
+      .input("ordNo", sql.NVarChar(50), orderNo)
+      .input("isClosed", sql.Bit, isTakeaway ? 1 : 0)
+      .input("statusCode", sql.Int, isTakeaway ? 3 : 2)
+      .input("tent", sql.VarChar(20), tentNumber ? String(tentNumber).trim() : null)
+      .input("isTent", sql.Bit, isTentNumber ? 1 : 0)
+      .input("isSelf", sql.Bit, isSelfCollect ? 1 : 0)
+      .input("discAmt", sql.Decimal(18, 2), parseFloat(discountAmount) || 0)
+      .input("discRem", sql.NVarChar(255), discountRemarks || null)
+      .input("extra", sql.Decimal(18, 2), parseFloat(extraCharge) || 0)
+      .query(`
+        UPDATE RestaurantOrderCur
+        SET isOrderClosed = @isClosed,
+            StatusCode = @statusCode,
+            entry_status = ${isKiosk ? "'K'" : "entry_status"},
+            TentNumber = COALESCE(@tent, TentNumber),
+            IsTentNumber = CASE WHEN @isTent = 1 THEN 1 ELSE IsTentNumber END,
+            IsSelfCollect = CASE WHEN @isSelf = 1 THEN 1 ELSE IsSelfCollect END,
+            DiscountAmount = CASE WHEN @discAmt > 0 THEN @discAmt ELSE DiscountAmount END,
+            DiscountRemarks = COALESCE(@discRem, DiscountRemarks),
+            TakeawayCharge = CASE WHEN @extra > 0 THEN @extra ELSE TakeawayCharge END,
+            ModifiedOn = GETDATE()
+        WHERE OrderNumber = @ordNo
+      `);
+
+    // 3. Update TableMaster (release Takeaway, keep Dine-In active as PAID with CurrentOrderId)
+    const cleanTid = toGuidOrNull(tableId);
+    if (cleanTid || tableNo) {
+      const tblReq = transaction.request()
+        .input("tblNo", sql.VarChar(50), String(tableNo || "").trim())
+        .input("ordNo", sql.NVarChar(50), orderNo)
+        .input("total", sql.Decimal(18, 2), parsedTotal);
+      if (cleanTid) tblReq.input("tid", sql.UniqueIdentifier, cleanTid);
+
+      if (isTakeaway) {
+        await tblReq.query(`
+          UPDATE TableMaster
+          SET Status = 0, CurrentOrderId = NULL, entry_status = NULL,
+              TotalAmount = 0, StartTime = NULL, PAYMENT_STATUS = 0, ModifiedOn = GETDATE()
+          WHERE ${cleanTid ? "TableId = @tid" : "RTRIM(LTRIM(TableNumber)) = RTRIM(LTRIM(@tblNo))"}
+        `);
+      } else {
+        await tblReq.query(`
+          UPDATE TableMaster
+          SET Status = 1, PAYMENT_STATUS = 1, CurrentOrderId = @ordNo,
+              entry_status = ${isKiosk ? "'K'" : "entry_status"},
+              TotalAmount = @total, ModifiedOn = GETDATE()
+          WHERE ${cleanTid ? "TableId = @tid" : "RTRIM(LTRIM(TableNumber)) = RTRIM(LTRIM(@tblNo))"}
+        `);
+      }
+    }
+
+    // 4. Fetch source order, active business date, items, cashier, terminal & insert SettlementHeader, RestaurantInvoice, SettlementItemDetail
+    const activeOrg = await getActiveOrganization(pool);
+    const DEFAULT_GUID = "00000000-0000-0000-0000-000000000000";
+    const settlementId = require("crypto").randomUUID();
+
+    const ordRes = await transaction.request()
+      .input("ordNo", sql.NVarChar(50), orderNo)
+      .query("SELECT TOP 1 * FROM RestaurantOrderCur WHERE OrderNumber = @ordNo ORDER BY CreatedOn DESC");
+    const order = ordRes.recordset[0] || {};
+
+    const dateRes = await transaction.request()
+      .query("SELECT TOP 1 StartDate FROM DateEntry ORDER BY CreatedDate DESC");
+    const activeStartDate = dateRes.recordset[0]?.StartDate;
+    const formattedStartDate = activeStartDate instanceof Date
+      ? activeStartDate.toISOString().split("T")[0]
+      : (order.start_date || new Date().toISOString().split("T")[0]);
+
+    const items = order.OrderId
+      ? (await transaction.request()
+          .input("orderId", sql.UniqueIdentifier, order.OrderId)
+          .query(`
+            SELECT d.*, dgm.CategoryId, cat.CategoryName, dish.DishGroupId, dgm.DishGroupName
+            FROM RestaurantOrderDetailCur d
+            LEFT JOIN DishMaster dish ON d.DishId = dish.DishId
+            LEFT JOIN DishGroupMaster dgm ON dish.DishGroupId = dgm.DishGroupId
+            LEFT JOIN CategoryMaster cat ON dgm.CategoryId = cat.CategoryId
+            WHERE d.OrderId = @orderId AND ISNULL(d.StatusCode, 1) != 0
+          `)).recordset || []
+      : [];
+
+    const totalAmountVal = Number(order.TotalAmount || parsedTotal || 0) || parsedTotal;
+    const takeawayCharge = Number(order.TakeawayCharge || 0);
+    const serviceCharge = Number(order.ServiceCharge || 0);
+    const totalTax = Number(order.TotalTax || 0);
+    const discAmt = Number(order.DiscountAmount || discountAmount || 0);
+    const roundedBy = Number(order.RoundedBy || 0);
+    const subTotal = Number(order.TotalAmountLessFreight || order.TotalLineItemAmount || (totalAmountVal - takeawayCharge - serviceCharge - totalTax)) || totalAmountVal;
+
+    let cashierId = order.CreatedBy;
+    const isNilCashier = !cashierId || String(cashierId).trim() === "" || String(cashierId).trim() === DEFAULT_GUID;
+    if (isNilCashier || String(order.entry_status || "").trim().toUpperCase() === "K" || isKiosk) {
+      const kioskUserRes = await transaction.request().query(`
+        SELECT TOP 1 um.UserId
+        FROM UserMaster um
+        LEFT JOIN UserGroupMaster g ON um.UserGroupid = g.UserGroupId
+        WHERE LOWER(LTRIM(RTRIM(ISNULL(um.UserName, '')))) = 'kiosk'
+           OR UPPER(LTRIM(RTRIM(ISNULL(g.UserGroupCode, '')))) = 'KIOSK'
+           OR LOWER(LTRIM(RTRIM(ISNULL(um.UserCode, '')))) = 'kiosk'
+      `);
+      if (kioskUserRes.recordset.length > 0 && kioskUserRes.recordset[0].UserId) {
+        cashierId = kioskUserRes.recordset[0].UserId;
+      }
+    }
+    if (!cashierId) cashierId = DEFAULT_GUID;
+
+    let terminalCode = "SR";
+    try {
+      const termRes = await transaction.request().query("SELECT TOP 1 TerminalCode FROM TerminalMaster WHERE Active = 1");
+      if (termRes.recordset.length > 0 && termRes.recordset[0].TerminalCode) {
+        terminalCode = termRes.recordset[0].TerminalCode;
+      }
+    } catch (_) {}
+
+    let cleanTableNo = String(order.Tableno || tableNo || (isTakeaway ? "TAKEAWAY" : "")).trim() || "TAKEAWAY";
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(cleanTableNo.replace(/[{}]/g, ""))) {
+      const tmLookup = await transaction.request()
+        .input("tid", sql.UniqueIdentifier, cleanTableNo.replace(/[{}]/g, ""))
+        .query("SELECT TOP 1 TableNumber FROM TableMaster WHERE TableId = @tid");
+      if (tmLookup.recordset.length > 0 && tmLookup.recordset[0].TableNumber) {
+        cleanTableNo = String(tmLookup.recordset[0].TableNumber).trim();
+      }
+    }
+
+    const resolvedOrderType = (isTakeaway || order.IsTakeAway || cleanTableNo.startsWith("TW")) ? "TAKEAWAY" : "DINE-IN";
+    const resolvedBizId = order.BusinessUnitId || activeOrg.businessUnitId || DEFAULT_GUID;
+    const resolvedEntryStatus = isKiosk ? "K" : (order.entry_status || null);
+
+    await transaction.request()
+      .input("sid", sql.UniqueIdentifier, settlementId)
+      .input("subTotal", sql.Money, subTotal > 0 ? subTotal : totalAmountVal)
+      .input("totalTax", sql.Money, totalTax)
+      .input("discountAmount", sql.Decimal(18, 2), discAmt)
+      .input("billNo", sql.NVarChar(50), orderNo)
+      .input("orderType", sql.NVarChar(50), resolvedOrderType)
+      .input("tableNo", sql.NVarChar(50), cleanTableNo)
+      .input("section", sql.NVarChar(50), resolvedOrderType === "TAKEAWAY" ? "TAKEAWAY" : null)
+      .input("cashierId", sql.UniqueIdentifier, cashierId)
+      .input("bizId", sql.UniqueIdentifier, resolvedBizId)
+      .input("sysAmount", sql.Money, totalAmountVal)
+      .input("guestName", sql.NVarChar(100), order.CustomerName || null)
+      .input("takeawayCharge", sql.Decimal(18, 2), takeawayCharge)
+      .input("serviceCharge", sql.Money, serviceCharge)
+      .input("roundedBy", sql.Money, roundedBy)
+      .input("startDate", sql.Date, formattedStartDate)
+      .input("entryStatus", sql.VarChar(10), resolvedEntryStatus)
+      .input("terminalCode", sql.VarChar(50), terminalCode)
+      .query(`
+        INSERT INTO SettlementHeader (
+          SettlementID, LastSettlementDate, LastDayEndDate, SubTotal, TotalTax, DiscountAmount, DiscountType,
+          BillNo, OrderType, TableNo, Section, CashierID, BusinessUnitId,
+          SysAmount, ManualAmount, CreatedBy, CreatedOn, SER_NAME,
+          VoidItemQty, VoidItemAmount, RoundedBy, ServiceCharge, GuestName, Pax, TotalPax, TakeawayCharge, start_date, IsCancelled, entry_status, TerminalCode
+        ) VALUES (
+          @sid, GETDATE(), GETDATE(), @subTotal, @totalTax, @discountAmount, 'fixed',
+          @billNo, @orderType, @tableNo, @section, @cashierId, @bizId,
+          @sysAmount, @sysAmount, @cashierId, GETDATE(), 'Kiosk',
+          0, 0, @roundedBy, @serviceCharge, @guestName, 1, 1, @takeawayCharge, @startDate, 0, @entryStatus, @terminalCode
+        )
+      `);
+
+    if (order.OrderId) {
+      await transaction.request()
+        .input("bizId", sql.UniqueIdentifier, resolvedBizId)
+        .input("sid", sql.UniqueIdentifier, settlementId)
+        .input("orderId", sql.UniqueIdentifier, order.OrderId)
+        .input("billNo", sql.NVarChar(50), orderNo)
+        .input("subTotal", sql.Decimal(18, 2), subTotal > 0 ? subTotal : totalAmountVal)
+        .input("totalTax", sql.Decimal(18, 2), totalTax)
+        .input("discountAmount", sql.Decimal(18, 2), discAmt)
+        .input("totalAmount", sql.Decimal(18, 2), totalAmountVal)
+        .input("userId", sql.UniqueIdentifier, cashierId)
+        .input("serviceCharge", sql.Decimal(18, 2), serviceCharge)
+        .input("roundedBy", sql.Decimal(18, 2), roundedBy)
+        .input("startDate", sql.Date, formattedStartDate)
+        .query(`
+          INSERT INTO RestaurantInvoice (
+            BusinessUnitId, RestaurantBillId, OrderId, BillNumber, OrderDateTime, TimeBilled,
+            TotalLineItemAmount, TotalTax, DiscountAmount, TotalAmount, StatusCode,
+            CreatedBy, CreatedOn, InvoiceDate, ServiceCharge, RoundedBy, TotalAmountLessFreight,
+            PaymentTermCode, Pax, start_date
+          ) VALUES (
+            @bizId, @sid, @orderId, @billNo, GETDATE(), GETDATE(),
+            @subTotal, @totalTax, @discountAmount, @totalAmount, 5,
+            @userId, GETDATE(), CAST(GETDATE() AS DATE), @serviceCharge, @roundedBy, @subTotal,
+            1, 1, @startDate
+          )
+        `);
+    }
+
+    for (const item of items) {
+      await transaction.request()
+        .input("sid", sql.UniqueIdentifier, settlementId)
+        .input("dishId", sql.UniqueIdentifier, item.DishId)
+        .input("dishName", sql.NVarChar(255), item.DishName || item.Description || "Item")
+        .input("songName", sql.NVarChar(255), item.SongName || "")
+        .input("qty", sql.Int, item.Quantity)
+        .input("price", sql.Decimal(18, 2), item.PricePerUnit)
+        .input("catId", sql.UniqueIdentifier, item.CategoryId || null)
+        .input("catName", sql.NVarChar(255), item.CategoryName || "MAIN")
+        .input("groupName", sql.NVarChar(255), item.DishGroupName || "GENERAL")
+        .input("startDate", sql.Date, formattedStartDate)
+        .query(`
+          INSERT INTO SettlementItemDetail (
+            SettlementID, DishId, DishName, SongName, Qty, Price, Status, OrderDateTime,
+            CategoryId, CategoryName, SubCategoryName, start_date
+          ) VALUES (
+            @sid, @dishId, @dishName, @songName, @qty, @price, 'NORMAL', GETDATE(),
+            @catId, @catName, @groupName, @startDate
+          )
+        `);
+    }
+
+    const { processSplitPayments } = require("../services/payment.service");
+    await processSplitPayments({
+      referenceType: "BILL",
+      referenceId: settlementId,
+      payments: [
+        {
+          payMode: String(paymentMethod || "YEAHPAY").trim(),
+          amount: parsedTotal,
+          referenceNo: referenceNo || bizOrderId || "",
+          isTerminalAlreadyProcessed: true,
+        },
+      ],
+      transaction,
+      businessUnitId: activeOrg.businessUnitId,
+      cashierId: toGuidOrNull(req.user?.userId) || "00000000-0000-0000-0000-000000000000",
+    });
+
+    await transaction.commit();
+
+    // Emit live table status update after commit so Category/Table screens update immediately without refresh
+    try {
+      const ioInst = req.app.get("io");
+      if (ioInst && (cleanTid || cleanTableNo)) {
+        const pmUpperEmit = String(paymentMethod || "").trim().toUpperCase();
+        const isYpEmit = pmUpperEmit !== "CASH" && (
+          pmUpperEmit.includes("YEAHPAY") ||
+          pmUpperEmit.includes("PAYNOW") ||
+          pmUpperEmit.includes("CARD") ||
+          pmUpperEmit.includes("WECHAT") ||
+          pmUpperEmit.includes("ALIPAY")
+        );
+        ioInst.emit("table_status_updated", {
+          tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
+          tableNo: cleanTableNo || undefined,
+          status: isTakeaway ? 0 : 1,
+          paymentStatus: isTakeaway ? 0 : 1,
+          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
+          totalAmount: isTakeaway ? 0 : totalAmountVal,
+          currentOrderId: isTakeaway ? null : orderNo,
+          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+        });
+        ioInst.emit("tables_updated");
+      }
+    } catch (_) {}
+
+    // 5. Queue KOT print jobs after commit (non-blocking)
+    try {
+      const { queueQRPrintJobs } = require("../utils/printHelper");
+      if (typeof queueQRPrintJobs === "function") {
+        await queueQRPrintJobs(pool, sql, {
+          orderId: orderNo,
+          tableNo: tableNo || "",
+          sentItems: Array.isArray(req.body.cart) ? req.body.cart : [],
+          isPaid: true,
+          payMode: String(paymentMethod || "CASH").trim(),
+          isKiosk: !!isKiosk,
+          io: req.app.get("io"),
+        });
+      }
+    } catch (printErr) {
+      console.warn("⚠️ [complete-online-payment] Print queue warning:", printErr.message);
+    }
+
+    return res.json({
+      success: true,
+      settlementId,
+      billNo: orderNo,
+      orderNumber: orderNo,
+      totalAmount: parsedTotal,
+    });
+  } catch (err) {
+    if (transaction._isStarted) {
+      try { await transaction.rollback(); } catch (_) {}
+    }
+    console.error("❌ [Kiosk] /complete-online-payment ERROR:", err.message);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Read-only order status lookup for Kiosk polling
+router.get("/status/:orderNo", async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    const orderNo = String(req.params.orderNo || "").trim();
+    if (!orderNo) return res.status(400).json({ success: false, error: "orderNo is required" });
+    const result = await pool.request()
+      .input("ordNo", sql.NVarChar(50), orderNo)
+      .query(`
+        SELECT TOP 1 OrderId, OrderNumber, StatusCode, isOrderClosed, entry_status, TotalAmount
+        FROM RestaurantOrderCur
+        WHERE OrderNumber = @ordNo
+        ORDER BY CreatedOn DESC
+      `);
+    if (result.recordset.length === 0) {
+      return res.status(404).json({ success: false, error: "Order not found" });
+    }
+    const row = result.recordset[0];
+    return res.json({
+      success: true,
+      orderId: row.OrderId,
+      orderNo: row.OrderNumber,
+      statusCode: row.StatusCode,
+      isOrderClosed: Boolean(row.isOrderClosed),
+      entryStatus: row.entry_status || null,
+      totalAmount: Number(row.TotalAmount || 0),
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Read-only order details lookup for Kiosk / POS modal
+router.get("/order-details/:orderNo", async (req, res) => {
+  try {
+    const pool = await poolPromise;
+    const orderNo = String(req.params.orderNo || "").trim();
+    if (!orderNo) return res.status(400).json({ success: false, error: "orderNo is required" });
+    const ordRes = await pool.request()
+      .input("ordNo", sql.NVarChar(50), orderNo)
+      .query("SELECT TOP 1 * FROM RestaurantOrderCur WHERE OrderNumber = @ordNo ORDER BY CreatedOn DESC");
+    if (ordRes.recordset.length === 0) {
+      return res.status(404).json({ success: false, error: "Order not found" });
+    }
+    const order = ordRes.recordset[0];
+    const itemsRes = await pool.request()
+      .input("orderId", sql.UniqueIdentifier, order.OrderId)
+      .query("SELECT * FROM RestaurantOrderDetailCur WHERE OrderId = @orderId AND ISNULL(StatusCode, 1) != 0");
+    return res.json({ success: true, order, items: itemsRes.recordset || [] });
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 

@@ -1040,14 +1040,20 @@ export default function SettlementScreen() {
     ]),
   );
 
-  // Socket-based instant sync: re-fetch when a settlement action or sale completes
+  // Socket-based instant sync: re-fetch when a settlement action or sale completes (debounced)
   useEffect(() => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
     const handleSettlementUpdate = () => {
-      if (selectedTerminal) fetchData();
+      if (!selectedTerminal) return;
+      if (debounceTimer) clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => {
+        fetchData();
+      }, 400);
     };
     socket.on("settlement_updated", handleSettlementUpdate);
     socket.on("order_closed", handleSettlementUpdate);
     return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
       socket.off("settlement_updated", handleSettlementUpdate);
       socket.off("order_closed", handleSettlementUpdate);
     };

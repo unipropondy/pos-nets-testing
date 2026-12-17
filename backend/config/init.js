@@ -666,16 +666,16 @@ async function initDB(pool) {
     await runQuery("Insert MEMBER Paymode", `
       IF NOT EXISTS (SELECT 1 FROM [dbo].[Paymode] WHERE LTRIM(RTRIM(PayMode)) = 'MEMBER')
       BEGIN
-          INSERT INTO [dbo].[Paymode] (Position, PayMode, Description, Active)
-          VALUES (5, 'MEMBER', 'MEMBER', 1)
+          INSERT INTO [dbo].[Paymode] (Position, PayMode, PaymodeName, Description, Active)
+          VALUES (5, 'MEMBER', 'MEMBER', 'MEMBER', 1)
       END
     `);
 
     await runQuery("Insert CREDIT Paymode", `
       IF NOT EXISTS (SELECT 1 FROM [dbo].[Paymode] WHERE LTRIM(RTRIM(PayMode)) = 'CREDIT')
       BEGIN
-          INSERT INTO [dbo].[Paymode] (Position, PayMode, Description, Active)
-          VALUES (6, 'CREDIT', 'CREDIT', 1)
+          INSERT INTO [dbo].[Paymode] (Position, PayMode, PaymodeName, Description, Active)
+          VALUES (6, 'CREDIT', 'CREDIT', 'CREDIT', 1)
       END
     `);
 
@@ -688,8 +688,8 @@ async function initDB(pool) {
           BEGIN
               SELECT @PosCard = ISNULL(MAX(Position), 20) + 1 FROM [dbo].[Paymode];
           END;
-          INSERT INTO [dbo].[Paymode] (Position, PayMode, Description, Active, Commission, ServiceCharge, isEntertainment, isVoucher, YeahPayEnabled, CreateDate)
-          VALUES (@PosCard, 'NETS CARD', 'NETS CARD', 1, 0, 0, 0, 0, 0, GETDATE())
+          INSERT INTO [dbo].[Paymode] (Position, PayMode, PaymodeName, Description, Active, Commission, ServiceCharge, isEntertainment, isVoucher, YeahPayEnabled, CreateDate)
+          VALUES (@PosCard, 'NETS CARD', 'NETS CARD', 'NETS CARD', 1, 0, 0, 0, 0, 0, GETDATE())
       END
     `);
 
@@ -701,8 +701,8 @@ async function initDB(pool) {
           BEGIN
               SELECT @PosQr = ISNULL(MAX(Position), 21) + 1 FROM [dbo].[Paymode];
           END;
-          INSERT INTO [dbo].[Paymode] (Position, PayMode, Description, Active, Commission, ServiceCharge, isEntertainment, isVoucher, YeahPayEnabled, CreateDate)
-          VALUES (@PosQr, 'NETS QR', 'NETS QR', 1, 0, 0, 0, 0, 0, GETDATE())
+          INSERT INTO [dbo].[Paymode] (Position, PayMode, PaymodeName, Description, Active, Commission, ServiceCharge, isEntertainment, isVoucher, YeahPayEnabled, CreateDate)
+          VALUES (@PosQr, 'NETS QR', 'NETS QR', 'NETS QR', 1, 0, 0, 0, 0, 0, GETDATE())
       END
     `);
 
@@ -715,8 +715,8 @@ async function initDB(pool) {
           BEGIN
               SELECT @PosCreditCard = ISNULL(MAX(Position), 22) + 1 FROM [dbo].[Paymode];
           END;
-          INSERT INTO [dbo].[Paymode] (Position, PayMode, Description, Active, Commission, ServiceCharge, isEntertainment, isVoucher, YeahPayEnabled, CreateDate)
-          VALUES (@PosCreditCard, 'NETS CREDIT CARD', 'NETS CREDIT CARD', 1, 0, 0, 0, 0, 0, GETDATE())
+          INSERT INTO [dbo].[Paymode] (Position, PayMode, PaymodeName, Description, Active, Commission, ServiceCharge, isEntertainment, isVoucher, YeahPayEnabled, CreateDate)
+          VALUES (@PosCreditCard, 'NETS CREDIT CARD', 'NETS CREDIT CARD', 'NETS CREDIT CARD', 1, 0, 0, 0, 0, 0, GETDATE())
       END
     `);
 

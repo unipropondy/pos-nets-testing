@@ -178,8 +178,18 @@ router.get("/payment/:terminal/:userId", async (req, res) => {
       GROUP BY LTRIM(RTRIM(ISNULL(pdc.Remarks, '')))
     `);
 
-    // Fetch credit outstanding & issued amounts separately for Credit Activity tracking
-    const creditOutstandingResult = await request.query(`
+    const runBoundQuery = (sqlText) => {
+      const r = pool.request();
+      r.input("TerminalCode", sql.VarChar, terminal);
+      if (userId && userId !== "ALL") {
+        r.input("UserIdParam", sql.VarChar, userId);
+      }
+      return r.query(sqlText);
+    };
+
+    // Run independent read-only summary queries concurrently on separate pool requests
+    const [creditOutstandingResult, ledgerResult, creditCashSettledResult] = await Promise.all([
+      runBoundQuery(`
       SELECT
         ISNULL(SUM(OutstandingAmount), 0) AS Amount,
         ISNULL(SUM(BillAmount), 0) AS BilledAmount,
@@ -190,10 +200,8 @@ router.get("/payment/:terminal/:userId", async (req, res) => {
         AND ISNULL(CustomerType, 'CREDIT') = 'CREDIT'
         AND ${cctBizDateFilter}
         ${creditUserFilter}
-    `);
-
-    // Non-cash credit settlements directly from PaymentTransactionDetails (ReferenceType='MEMBER')
-    const ledgerResult = await request.query(`
+    `),
+      runBoundQuery(`
       SELECT
         pm.PayMode AS PaymodeName,
         ISNULL(SUM(ptd.Amount), 0) AS Amount,
@@ -205,10 +213,8 @@ router.get("/payment/:terminal/:userId", async (req, res) => {
         AND ${ptdDateFilter}
         ${ptdUserFilter}
       GROUP BY pm.PayMode
-    `);
-
-    // Cash credit settlements: CCT PAYMENT rows with CASH paymentMethod
-    const creditCashSettledResult = await request.query(`
+    `),
+      runBoundQuery(`
       SELECT
         ISNULL(SUM(cct.PaidAmount), 0) AS Amount,
         COUNT(*) AS PayCount
@@ -218,7 +224,8 @@ router.get("/payment/:terminal/:userId", async (req, res) => {
         AND UPPER(LTRIM(RTRIM(cct.PaymentMethod))) LIKE '%CASH%'
         AND ${cctBizDateFilter.replace('start_date', 'cct.start_date')}
         ${creditUserFilter}
-    `);
+    `),
+    ]);
 
     const normalizePayMode = (paymentMethod = "CASH") => {
       const raw = String(paymentMethod || "CASH").toUpperCase().trim();

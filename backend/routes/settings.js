@@ -86,6 +86,9 @@ router.get("/", async (req, res) => {
       QuickServeEnableKOT: settings?.QuickServeEnableKOT !== undefined ? (settings.QuickServeEnableKOT ? 1 : 0) : 1,
       QuickServeEnableKDS: settings?.QuickServeEnableKDS !== undefined ? (settings.QuickServeEnableKDS ? 1 : 0) : 1,
       QuickServeEnableKDSPrinter: settings?.QuickServeEnableKDSPrinter !== undefined ? (settings.QuickServeEnableKDSPrinter ? 1 : 0) : 1,
+      EnableKiosk: settings?.EnableKiosk !== undefined ? (settings.EnableKiosk ? 1 : 0) : 0,
+      Enablekiosktable: settings?.Enablekiosktable !== undefined ? (settings.Enablekiosktable ? 1 : 0) : 0,
+      KioskFavouriteTitle: settings?.KioskFavouriteTitle?.trim() || "Favourite",
       MenuNavigationMode: settings?.MenuNavigationMode || "scroll",
     });
   } catch (err) {
@@ -96,7 +99,10 @@ router.get("/", async (req, res) => {
 // 🔹 UPDATE Settings
 router.post("/update", async (req, res) => {
   try {
-    const { upiId, shopName, qrCodeUrl, enableKOT, enableKDS, enableCheckoutBill, enableCheckoutFlow, enableDirectProcessToPay, customerSideDisplay, enableGuestDetailsPopup, enableCashDrawer, SVCIdentification, enableKDSPrint, enableCombo, enableQuickServe, quickServeEnableKOT, quickServeEnableKDS, quickServeEnableKDSPrinter, showLoyalty, showRewardPoints, showPromoCode, enableOnlinePayment, enableQROrderAutoPrint, enableComboPrint, enableRequestService, enableCookingInstructions, enableDirectPaymentToProcess, enableSkipSummaryScreen, enableReceiptPrint, enableVoiceSuccess, enableNotificationSound, menuNavigationMode } = req.body;
+    const { upiId, shopName, qrCodeUrl, enableKOT, enableKDS, enableCheckoutBill, enableCheckoutFlow, enableDirectProcessToPay, customerSideDisplay, enableGuestDetailsPopup, enableCashDrawer, SVCIdentification, enableKDSPrint, enableCombo, enableQuickServe, quickServeEnableKOT, quickServeEnableKDS, quickServeEnableKDSPrinter, showLoyalty, showRewardPoints, showPromoCode, enableOnlinePayment, enableQROrderAutoPrint, enableComboPrint, enableRequestService, enableCookingInstructions, enableDirectPaymentToProcess, enableSkipSummaryScreen, enableReceiptPrint, enableVoiceSuccess, enableNotificationSound, menuNavigationMode, enableKiosk, EnableKiosk, enableKioskTable, enablekiosktable, Enablekiosktable, kioskFavouriteTitle, KioskFavouriteTitle } = req.body;
+    const resolvedEnableKiosk = enableKiosk !== undefined ? enableKiosk : EnableKiosk;
+    const resolvedEnableKioskTable = enableKioskTable !== undefined ? enableKioskTable : (enablekiosktable !== undefined ? enablekiosktable : Enablekiosktable);
+    const resolvedKioskFavTitle = (kioskFavouriteTitle !== undefined ? kioskFavouriteTitle : KioskFavouriteTitle);
     const pool = await poolPromise;
 
     // Snapshot existing app settings before update
@@ -142,6 +148,9 @@ router.post("/update", async (req, res) => {
       .input("EnableVoiceSuccess", sql.Bit, enableVoiceSuccess !== undefined ? enableVoiceSuccess : 1)
       .input("EnableNotificationSound", sql.Bit, enableNotificationSound !== undefined ? enableNotificationSound : 1)
       .input("MenuNavigationMode", sql.NVarChar, menuNavigationMode || "scroll")
+      .input("EnableKiosk", sql.Bit, resolvedEnableKiosk !== undefined ? (resolvedEnableKiosk ? 1 : 0) : (oldAppSettings.EnableKiosk ? 1 : 0))
+      .input("Enablekiosktable", sql.Bit, resolvedEnableKioskTable !== undefined ? (resolvedEnableKioskTable ? 1 : 0) : (oldAppSettings.Enablekiosktable ? 1 : 0))
+      .input("KioskFavouriteTitle", sql.NVarChar(100), (resolvedKioskFavTitle && String(resolvedKioskFavTitle).trim()) ? String(resolvedKioskFavTitle).trim() : (oldAppSettings.KioskFavouriteTitle || "Favourite"))
       .query(`
         IF EXISTS (SELECT 1 FROM AppSettings)
         BEGIN
@@ -179,6 +188,9 @@ router.post("/update", async (req, res) => {
             EnableVoiceSuccess = @EnableVoiceSuccess,
             EnableNotificationSound = @EnableNotificationSound,
             MenuNavigationMode = @MenuNavigationMode,
+            EnableKiosk = @EnableKiosk,
+            Enablekiosktable = @Enablekiosktable,
+            KioskFavouriteTitle = @KioskFavouriteTitle,
             UpdatedOn = GETDATE()
         END
         ELSE

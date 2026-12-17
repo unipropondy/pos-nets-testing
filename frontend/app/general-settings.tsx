@@ -190,6 +190,9 @@ export default function GeneralSettingsScreen() {
       ? settings.enableNotificationSound
       : true,
   );
+  const [kioskFavouriteTitle, setKioskFavouriteTitle] = useState(
+    settings.kioskFavouriteTitle?.trim() || "Favourite",
+  );
   const [menuNavigationMode, setMenuNavigationMode] = useState<"scroll" | "prev_next">(
     settings.menuNavigationMode || "scroll"
   );
@@ -334,6 +337,9 @@ export default function GeneralSettingsScreen() {
         ? settings.enableNotificationSound
         : true,
     );
+    setKioskFavouriteTitle(
+      settings.kioskFavouriteTitle?.trim() || "Favourite",
+    );
     setMenuNavigationMode(
       (settings.menuNavigationMode === "prev_next" || (settings.menuNavigationMode as any) === "prevNext")
         ? "prev_next"
@@ -426,6 +432,7 @@ export default function GeneralSettingsScreen() {
         enableReceiptPrint,
         enableVoiceSuccess,
         enableNotificationSound,
+        kioskFavouriteTitle: kioskFavouriteTitle.trim() || "Favourite",
         menuNavigationMode,
       },
       {
@@ -831,6 +838,38 @@ export default function GeneralSettingsScreen() {
             </View>
           </View>
         ))}
+        {/* Kiosk Display Settings */}
+        <View style={styles.sectionContainer}>
+          <View style={styles.sectionHeader}>
+            <Ionicons name="tablet-portrait-outline" size={20} color={Theme.primary} />
+            <Text style={styles.sectionTitleText}>Kiosk Display</Text>
+          </View>
+          <View style={{ backgroundColor: "#fff", borderRadius: 14, borderWidth: 1, borderColor: "#fed7aa", padding: 16 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 10, marginBottom: 6 }}>
+              <Ionicons name="star-outline" size={18} color={Theme.primary} />
+              <Text style={{ fontSize: 15, fontWeight: "700", color: "#0f172a" }}>Kiosk Favourites Header Name</Text>
+            </View>
+            <Text style={{ fontSize: 13, color: "#64748b", marginBottom: 10 }}>
+              Custom category title shown in Kiosk for dishes marked as Favourite (e.g. Favourite, Weekend Special, Best Combos).
+            </Text>
+            <TextInput
+              value={kioskFavouriteTitle}
+              onChangeText={setKioskFavouriteTitle}
+              placeholder="Favourite"
+              placeholderTextColor="#94a3b8"
+              style={{
+                borderWidth: 1,
+                borderColor: "#cbd5e1",
+                borderRadius: 10,
+                paddingHorizontal: 14,
+                paddingVertical: 10,
+                fontSize: 15,
+                color: "#0f172a",
+                backgroundColor: "#ffffff",
+              }}
+            />
+          </View>
+        </View>
       </ScrollView>
 
       {/* Footer */}

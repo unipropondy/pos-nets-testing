@@ -1,3 +1,4 @@
+import HeaderClock from "../components/HeaderClock";
 import { API_URL } from "@/constants/Config";
 import { Ionicons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
@@ -31,7 +32,7 @@ export default function StaffAttendanceScreen() {
   const [staffName, setStaffName] = useState("");
   const router = useRouter();
   const [isLoading, setIsLoading] = useState(false);
-  const [currentTime, setCurrentTime] = useState(new Date());
+  // Removed top-level currentTime state; HeaderClock owns its own 1s interval.
   const [todaySummary, setTodaySummary] = useState<any>(null);
   const [todayLogs, setTodayLogs] = useState<any[]>([]);
   const [refreshing, setRefreshing] = useState(false);
@@ -177,16 +178,13 @@ export default function StaffAttendanceScreen() {
   };
 
   const handlePressIn = (id: number) => {
-    Animated.spring(btnScales[id], { toValue: 0.96, useNativeDriver: true }).start();
+    Animated.spring(btnScales[id], { toValue: 0.96, useNativeDriver: Platform.OS !== "web" }).start();
   };
   const handlePressOut = (id: number) => {
-    Animated.spring(btnScales[id], { toValue: 1, friction: 3, tension: 40, useNativeDriver: true }).start();
+    Animated.spring(btnScales[id], { toValue: 1, friction: 3, tension: 40, useNativeDriver: Platform.OS !== "web" }).start();
   };
 
-  useEffect(() => {
-    const timer = setInterval(() => setCurrentTime(new Date()), 1000);
-    return () => clearInterval(timer);
-  }, []);
+  // Clock interval moved to HeaderClock component.
 
   useEffect(() => {
     loadSavedCredentials();
@@ -327,7 +325,7 @@ export default function StaffAttendanceScreen() {
           <Ionicons name="arrow-back" size={20} color={Theme.textPrimary} />
         </TouchableOpacity>
         <Text style={styles.headerTitle}>Staff Attendance</Text>
-        <Text style={styles.headerTime}>{formatToSingaporeTime(currentTime)}</Text>
+        <HeaderClock style={styles.headerTime} formatTime={formatToSingaporeTime} />
       </View>
 
       <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} style={{ flex: 1 }}>

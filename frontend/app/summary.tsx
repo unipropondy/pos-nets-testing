@@ -896,6 +896,9 @@ export default function SummaryScreen() {
           if (context.tableId) {
             useCartStore.getState().setCartItems(context.tableId, [], true);
           }
+          const perfId = `P2E6-${Date.now().toString(36)}`;
+          (globalThis as any).__posPerfTrace = { id: perfId, t0: performance.now() };
+          console.log(`⏱️ [PERF] [${perfId}] settlement_clear_cart t=0ms`);
           clearCart(); // This clears unsent items for the current context
           useOrderContextStore.getState().clearOrderContext(); // Clear context
           
@@ -1419,21 +1422,45 @@ export default function SummaryScreen() {
   const gstAmountRaw = useMemo(() => taxableAmount * gstRate, [taxableAmount, gstRate]);
 
   // 🖥️ CUSTOMER DISPLAY REAL-TIME SYNC
+  const lastCustomerDisplaySigRef = React.useRef<string | null>(null);
   useEffect(() => {
     if (context && finalItems && finalItems.length > 0) {
-      console.log("🖥️ [Summary] Syncing finalItems to Customer Display:", finalItems.length);
-      CustomerDisplaySync.syncCart({
-        orderContext: context,
-        cart: finalItems,
-        discountInfo: discountInfo,
+      const sig = JSON.stringify({
+        orderNumber: (context as any).orderNumber || context.tableId || "",
+        items: finalItems.map((it: any) => [
+          it.id ?? it.DishId ?? "",
+          it.qty ?? it.quantity ?? 1,
+          it.price ?? it.Price ?? 0,
+        ]),
+        discountInfo,
         gstPercentage: settings.gstPercentage || 0,
-        roundOff: 0,
-        active: true,
         takeawayCharge: currentTakeawayCharge,
       });
+      if (lastCustomerDisplaySigRef.current === sig) return;
+      try {
+        console.log("🖥️ [Summary] Syncing finalItems to Customer Display:", finalItems.length);
+        CustomerDisplaySync.syncCart({
+          orderContext: context,
+          cart: finalItems,
+          discountInfo: discountInfo,
+          gstPercentage: settings.gstPercentage || 0,
+          roundOff: 0,
+          active: true,
+          takeawayCharge: currentTakeawayCharge,
+        });
+        lastCustomerDisplaySigRef.current = sig;
+      } catch (e) {
+        console.warn("🖥️ [Summary] CustomerDisplaySync.syncCart failed:", e);
+      }
     } else {
-      console.log("🖥️ [Summary] finalItems empty or null, syncing idle");
-      CustomerDisplaySync.syncIdle();
+      if (lastCustomerDisplaySigRef.current === "__IDLE__") return;
+      try {
+        console.log("🖥️ [Summary] finalItems empty or null, syncing idle");
+        CustomerDisplaySync.syncIdle();
+        lastCustomerDisplaySigRef.current = "__IDLE__";
+      } catch (e) {
+        console.warn("🖥️ [Summary] CustomerDisplaySync.syncIdle failed:", e);
+      }
     }
   }, [context, finalItems, discountInfo, settings, currentTakeawayCharge]);
 

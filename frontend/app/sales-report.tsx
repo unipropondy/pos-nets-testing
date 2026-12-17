@@ -499,21 +499,6 @@ export default function SalesReport() {
         if (savedModes) setActivePaymentModes(JSON.parse(savedModes));
         if (savedTypes) setActiveOrderTypes(JSON.parse(savedTypes));
         if (savedSort) setSortOrder(savedSort as "NEWEST" | "HIGHEST");
-
-        try {
-          const res = await fetch(`${API_URL}/api/settlement/active-day`);
-          const data = await res.json();
-          if (data.success && data.active && data.startDate) {
-            setSelectedDate(data.startDate);
-            setActiveBusinessDate(data.startDate);
-            await AsyncStorage.setItem("selected_business_date", data.startDate);
-          } else {
-            setActiveBusinessDate(null);
-            await AsyncStorage.removeItem("selected_business_date");
-          }
-        } catch (err) {
-          console.error("Failed to fetch active business day:", err);
-        }
       } catch (e) {
         console.error("Load state error:", e);
       }
@@ -552,11 +537,13 @@ export default function SalesReport() {
   useEffect(() => {
     const saveState = async () => {
       try {
-        await AsyncStorage.setItem("sales_selected_filter", selectedFilter);
-        await AsyncStorage.setItem("sales_download_filter", downloadFilter);
-        await AsyncStorage.setItem("sales_payment_modes", JSON.stringify(activePaymentModes));
-        await AsyncStorage.setItem("sales_order_types", JSON.stringify(activeOrderTypes));
-        await AsyncStorage.setItem("sales_sort_order", sortOrder);
+        await AsyncStorage.multiSet([
+          ["sales_selected_filter", selectedFilter],
+          ["sales_download_filter", downloadFilter],
+          ["sales_payment_modes", JSON.stringify(activePaymentModes)],
+          ["sales_order_types", JSON.stringify(activeOrderTypes)],
+          ["sales_sort_order", sortOrder],
+        ]);
       } catch (e) {
         console.error("Save state error:", e);
       }
@@ -1462,6 +1449,15 @@ export default function SalesReport() {
           if (s.entryStatus === "q" || s.entry_status === "q" || s.isQROrder) {
             acc.QROrderCount += 1;
           }
+          const entrySt = String(s.entryStatus || s.entry_status || "").trim().toUpperCase();
+          if (
+            entrySt === "K" ||
+            !!s.isKioskOrder ||
+            String(s.UserLogin || "").trim().toLowerCase() === "kiosk" ||
+            String(s.RoleName || "").trim().toUpperCase() === "KIOSK"
+          ) {
+            acc.KioskOrderCount += 1;
+          }
           acc.TotalItems += (s.ReceiptCount || 0);
           acc.TotalVoids += s.VoidQty || 0;
           acc.TotalVoidAmount += Math.round(((s.VoidAmount || 0) + Number.EPSILON) * 100) / 100;
@@ -1477,6 +1473,7 @@ export default function SalesReport() {
         TotalSales: 0,
         TotalTransactions: 0,
         QROrderCount: 0,
+        KioskOrderCount: 0,
         TotalItems: 0,
         Cash: 0,
         Card: 0,
@@ -3128,8 +3125,9 @@ export default function SalesReport() {
               {renderMetricTile("Items Sold", filteredMetrics.TotalItems, "fast-food-outline", "#ec4899")}
             </View>
 
-            {/* Row 5 (Centered 2 cards) */}
-            <View style={[styles.metricsRow, styles.metricsRowCentered]}>
+            {/* Row 5 */}
+            <View style={styles.metricsRow}>
+              {renderMetricTile("Kiosk Orders Count", filteredMetrics.KioskOrderCount, "tablet-portrait-outline", "#0ea5e9")}
               {renderMetricTile("Total Voids", `${filteredMetrics.TotalVoids} (${formatCurrency(filteredMetrics.TotalVoidAmount)})`, "trash-outline", "#ef4444")}
               {renderMetricTile("Cancelled Orders", `${filteredMetrics.CancelledCount} (${formatCurrency(filteredMetrics.CancelledAmount)})`, "close-circle-outline", Theme.danger)}
             </View>
@@ -3176,6 +3174,7 @@ export default function SalesReport() {
             </View>
 
             <View style={styles.metricsRow}>
+              {renderMetricTile("Kiosk Orders Count", filteredMetrics.KioskOrderCount, "tablet-portrait-outline", "#0ea5e9")}
               {renderMetricTile("Total Voids", `${filteredMetrics.TotalVoids} (${formatCurrency(filteredMetrics.TotalVoidAmount)})`, "trash-outline", "#ef4444")}
               {renderMetricTile("Cancelled Orders", `${filteredMetrics.CancelledCount} (${formatCurrency(filteredMetrics.CancelledAmount)})`, "close-circle-outline", Theme.danger)}
             </View>
@@ -3420,6 +3419,12 @@ export default function SalesReport() {
                 <Text style={styles.metricLabel}>QR Orders</Text>
                 <Text style={styles.metricValueSmall}>
                   {filteredMetrics.QROrderCount}
+                </Text>
+              </View>
+              <View style={styles.metricRow}>
+                <Text style={styles.metricLabel}>Kiosk Orders</Text>
+                <Text style={styles.metricValueSmall}>
+                  {filteredMetrics.KioskOrderCount}
                 </Text>
               </View>
               <View style={styles.metricRow}>

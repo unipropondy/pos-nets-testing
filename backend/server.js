@@ -152,9 +152,54 @@ const PORT = process.env.PORT || 3000;
 // Expose io to routes
 app.set("io", io);
 
+const { verifyJwtToken } = require("./middleware/auth");
+const { verifyBridgeCredentials, hasMappedBridgeTokens } = require("./routes/printJobs");
+
+io.use((socket, next) => {
+  const auth = socket.handshake?.auth || {};
+  const headers = socket.handshake?.headers || {};
+  const bridgeToken = auth.bridgeToken || headers["x-bridge-token"];
+  const requestedStoreId = auth.storeId || headers["x-store-id"];
+
+  if (bridgeToken) {
+    const check = verifyBridgeCredentials(bridgeToken, requestedStoreId);
+    if (!check.ok || check.isLegacy) {
+      return next(new Error(check.error || "Unauthorized: Bridge mapping required for Socket.IO room"));
+    }
+    socket.data.bridgeStoreId = check.storeId;
+    return next();
+  }
+
+  const authHeader = headers["authorization"];
+  const bearerToken = typeof authHeader === "string" && authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : null;
+  const jwtToken = auth.token || bearerToken;
+
+  if (jwtToken) {
+    try {
+      socket.data.user = verifyJwtToken(jwtToken);
+      return next();
+    } catch (_) {
+      return next(new Error("Invalid or expired token"));
+    }
+  }
+
+  socket.data.isGuest = true;
+  return next();
+});
+
 // Socket.io Connection
 io.on("connection", (socket) => {
   console.log("🔌 New client connected:", socket.id);
+  if (socket.data?.bridgeStoreId) {
+    socket.join(`print_bridge_${socket.data.bridgeStoreId}`);
+  } else if (socket.data?.user?.role) {
+    const roleUpper = String(socket.data.user.role).toUpperCase();
+    if (roleUpper === "KDS") {
+      socket.join("role_kds");
+    } else if (["ADMIN", "ADMINISTRATOR", "SUPERADMIN", "MANAGER", "SUPERVISOR", "CASHIER", "WAITER", "POS"].includes(roleUpper)) {
+      socket.join("role_pos");
+    }
+  }
 
   // Broadcast new orders to other clients (e.g. KDS screens)
   socket.on("new_order", (data) => {
@@ -520,7 +565,7 @@ const ALLOWED_QR_API_PREFIXES = [
 ];
 
 // QR Domain Perimeter Enforcement Middleware
-app.use((req, res, next) => {
+app.use(async (req, res, next) => {
   if (!isQrDomainRequest(req)) {
     return next();
   }
@@ -552,15 +597,17 @@ app.use((req, res, next) => {
     return express.static(qrDistPath)(req, res, next);
   }
 
+const fileExists = (p) => fs.promises.access(p).then(() => true, () => false);
+
   // 4. Customer Page Navigation
   if (reqPath === "/" || reqPath.startsWith("/customer")) {
     const qrDistPath = path.join(__dirname, "dist-qr");
     const customerHtmlPath = path.join(qrDistPath, "customer", "index.html");
-    if (fs.existsSync(customerHtmlPath)) {
+    if (await fileExists(customerHtmlPath)) {
       return res.sendFile(customerHtmlPath);
     }
     const rootIndexHtml = path.join(qrDistPath, "index.html");
-    if (fs.existsSync(rootIndexHtml)) {
+    if (await fileExists(rootIndexHtml)) {
       return res.sendFile(rootIndexHtml);
     }
   }
@@ -568,7 +615,7 @@ app.use((req, res, next) => {
   // 5. Block all other staff, POS, admin, or terminal routes on QR domain
   console.warn(`🛑 [QR Perimeter] Blocked unauthorized frontend route access from QR domain: ${reqPath}`);
   const notFoundPath = path.join(__dirname, "dist-qr", "404.html");
-  if (fs.existsSync(notFoundPath)) {
+  if (await fileExists(notFoundPath)) {
     return res.status(404).sendFile(notFoundPath);
   }
   return res.status(403).send("Access Forbidden: Only customer ordering is permitted on this domain.");
@@ -611,13 +658,15 @@ app.post("/api/logs/client", express.json(), (req, res) => {
 });
 
 // 🔍 SYSTEM LOGS DIAGNOSTICS & VIEWER (Available even if database is offline)
-app.get("/api/logs/info", (req, res) => {
+app.get("/api/logs/info", async (req, res) => {
   const currentBackendPath = getDailyBackendLogPath();
   const currentFrontendPath = getDailyFrontendLogPath();
   let backendSize = 0;
   let frontendSize = 0;
-  try { if (fs.existsSync(currentBackendPath)) backendSize = fs.statSync(currentBackendPath).size; } catch { }
-  try { if (fs.existsSync(currentFrontendPath)) frontendSize = fs.statSync(currentFrontendPath).size; } catch { }
+  await Promise.all([
+    fs.promises.stat(currentBackendPath).then((s) => { backendSize = s.size; }).catch(() => {}),
+    fs.promises.stat(currentFrontendPath).then((s) => { frontendSize = s.size; }).catch(() => {}),
+  ]);
 
   res.json({
     status: "ok",
@@ -645,44 +694,48 @@ app.all("/api/logs/open-folder", (req, res) => {
   }
 });
 
-app.get("/api/logs/download/backend", (req, res) => {
+app.get("/api/logs/download/backend", async (req, res) => {
   const currentBackendPath = getDailyBackendLogPath();
-  if (fs.existsSync(currentBackendPath)) {
+  const fallbackBackendPath = path.join(logsDir, "backend.log");
+  if (await fs.promises.access(currentBackendPath).then(() => true, () => false)) {
     res.download(currentBackendPath, path.basename(currentBackendPath));
-  } else if (fs.existsSync(path.join(logsDir, "backend.log"))) {
-    res.download(path.join(logsDir, "backend.log"), "backend.log");
+  } else if (await fs.promises.access(fallbackBackendPath).then(() => true, () => false)) {
+    res.download(fallbackBackendPath, "backend.log");
   } else {
     res.status(404).send("backend log does not exist yet.");
   }
 });
 
-app.get("/api/logs/download/frontend", (req, res) => {
+app.get("/api/logs/download/frontend", async (req, res) => {
   const currentFrontendPath = getDailyFrontendLogPath();
-  if (fs.existsSync(currentFrontendPath)) {
+  const fallbackFrontendPath = path.join(logsDir, "frontend.log");
+  if (await fs.promises.access(currentFrontendPath).then(() => true, () => false)) {
     res.download(currentFrontendPath, path.basename(currentFrontendPath));
-  } else if (fs.existsSync(path.join(logsDir, "frontend.log"))) {
-    res.download(path.join(logsDir, "frontend.log"), "frontend.log");
+  } else if (await fs.promises.access(fallbackFrontendPath).then(() => true, () => false)) {
+    res.download(fallbackFrontendPath, "frontend.log");
   } else {
     res.status(404).send("frontend log does not exist yet.");
   }
 });
 
-app.get("/api/logs/view", (req, res) => {
-  const getTail = (filePath, linesCount = 200) => {
+app.get("/api/logs/view", async (req, res) => {
+  const getTail = async (filePath, linesCount = 200) => {
     try {
-      if (!fs.existsSync(filePath)) return "(No log entries yet)";
-      const content = fs.readFileSync(filePath, "utf8");
+      const content = await fs.promises.readFile(filePath, "utf8");
       const lines = content.trim().split("\n");
       return lines.slice(-linesCount).join("\n");
     } catch (e) {
+      if (e && e.code === "ENOENT") return "(No log entries yet)";
       return `Error reading log: ${e.message}`;
     }
   };
 
   const currentBackendPath = getDailyBackendLogPath();
   const currentFrontendPath = getDailyFrontendLogPath();
-  const backendTail = getTail(currentBackendPath);
-  const frontendTail = getTail(currentFrontendPath);
+  const [backendTail, frontendTail] = await Promise.all([
+    getTail(currentBackendPath),
+    getTail(currentFrontendPath),
+  ]);
 
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   res.send(`<!DOCTYPE html>
@@ -854,11 +907,11 @@ app.use("/api/combo", comboRoutes);
 app.use("/api/rewards", rewardRoutes);
 const cashDrawerRouter = require("./routes/cashDrawer");
 app.use("/api/cash-drawer", cashDrawerRouter);
-const printJobsRouter = require("./routes/printJobs");
-app.use("/api/print-jobs", printJobsRouter);
+app.use("/api/print-jobs", require("./routes/printJobs"));
 const terminalRoutes = require("./routes/terminal");
 app.use("/api/terminal", terminalRoutes);
 app.use("/api/sync", syncRoutes);
+app.use("/api/promotions", require("./routes/promotions"));
 // AI Chat Integration
 const aiRouter = require("./ai-service-src/routes/ai.routes");
 const jwt = require("jsonwebtoken");
@@ -904,14 +957,30 @@ app.use("/api/ai", aiApiLimiter, authenticateAiToken, requireAiAuthorizedRole, a
 app.use("/api/v1/ai", aiApiLimiter, authenticateAiToken, requireAiAuthorizedRole, aiRouter);
 
 // Root Endpoints (Serve static client SPA fallback routing)
-app.get(["/", /^\/customer.*/], (req, res) => {
+app.get(["/", /^\/customer.*/], async (req, res) => {
   if (isQrDomainRequest(req)) {
     const qrCustomerHtml = path.join(__dirname, "dist-qr", "customer", "index.html");
-    if (fs.existsSync(qrCustomerHtml)) {
+    if (await fs.promises.access(qrCustomerHtml).then(() => true, () => false)) {
       return res.sendFile(qrCustomerHtml);
     }
   }
   res.sendFile(path.join(__dirname, "dist", "index.html"));
+});
+
+app.get("/api/diagnostics/pool", require("./middleware/auth").authenticateToken, (req, res) => {
+  const role = String(req.user?.role || req.user?.UserRole || "").toUpperCase();
+  if (role && role !== "ADMIN" && role !== "MANAGER" && role !== "SUPERADMIN") {
+    return res.status(403).json({ success: false, message: "Admin access required" });
+  }
+  const { getLocalPoolMetrics } = require("./config/db");
+  const { getDbRequestMetrics } = require("./utils/dbRequestMetrics");
+  const limiter = require("./utils/dbConcurrencyLimiter");
+  return res.json({
+    success: true,
+    pool: getLocalPoolMetrics(),
+    dbRequests: getDbRequestMetrics(),
+    limiter: limiter.getStats(),
+  });
 });
 
 app.get("/health", (req, res) => {
@@ -1079,10 +1148,10 @@ Image Cache: Size=${stats.imageCache.size}/${stats.imageCache.maxSize}, EstMemor
 
     console.log(logMessage);
     const logsDir = path.dirname(DIAGNOSTICS_LOG_FILE);
-    if (!fs.existsSync(logsDir)) {
-      fs.mkdirSync(logsDir, { recursive: true });
-    }
-    fs.appendFileSync(DIAGNOSTICS_LOG_FILE, logMessage + "\n", "utf8");
+    fs.promises
+      .mkdir(logsDir, { recursive: true })
+      .then(() => fs.promises.appendFile(DIAGNOSTICS_LOG_FILE, logMessage + "\n", "utf8"))
+      .catch((err) => console.error("⚠️ [Diagnostics] Async file write failed:", err.message));
   } catch (err) {
     console.error("⚠️ [Diagnostics] Logging failed:", err.message);
   }
@@ -1129,14 +1198,10 @@ httpServer.listen(PORT, "0.0.0.0", async () => {
 
     const pool = await poolPromise;
     if (pool) {
-      // 2. Auto-clone and sync all missing tables and master data from Remote Cloud DB FIRST!
-      console.log("🔄 [Startup] Auto-replicating schema and master data from Remote Cloud DB...");
-      await syncSchemaFromRemoteToLocal(pool);
-
-      // 3. Run schema check and POS-specific additions/indexes
+      // 2. Run schema check and POS-specific additions/indexes first so APIs are immediately fast
       await initDB(pool);
 
-      // 4. Safe one-time migration: Fix any active tables with NULL StartTime
+      // 3. Safe one-time migration: Fix any active tables with NULL StartTime
       try {
         await pool.request().query(`
           IF OBJECT_ID('TableMaster', 'U') IS NOT NULL
@@ -1148,9 +1213,21 @@ httpServer.listen(PORT, "0.0.0.0", async () => {
         console.warn("⚠️ Could not update TableMaster start times:", tableErr.message);
       }
       console.log("✅ Local Database initialized and ready.");
+
+      // 4. Defer heavy Remote -> Local schema/catalog sync so initial POS/Kiosk/KDS requests never contend at startup
+      setTimeout(async () => {
+        try {
+          console.log("🔄 [Startup] Auto-replicating schema and master data from Remote Cloud DB...");
+          await syncSchemaFromRemoteToLocal(pool);
+        } catch (syncErr) {
+          console.warn("⚠️ [Startup] Deferred schema sync warning:", syncErr.message);
+        } finally {
+          startSyncWorker(5000);
+        }
+      }, 3000);
+    } else {
+      startSyncWorker(5000);
     }
-    // Start Hybrid Offline & Online Database Sync Worker (syncs every 5s)
-    startSyncWorker(5000);
 
     // 🚀 Start real-time table & menu pollers now that DB is fully ready
     setTimeout(pollTables, 1000);
@@ -1185,12 +1262,19 @@ httpServer.listen(PORT, "0.0.0.0", async () => {
         const result = await pool.request().query(`
           UPDATE PrintJobQueue
           SET Status = 'PENDING', ProcessedOn = NULL, Attempts = 0
+          OUTPUT INSERTED.StoreId
           WHERE Status = 'PROCESSING' AND DATEDIFF(minute, ProcessedOn, GETDATE()) >= 3
         `);
         if (result.rowsAffected[0] > 0) {
           console.log(`🧹 [PrintQueue Cleanup] Reset ${result.rowsAffected[0]} stuck print jobs back to PENDING.`);
-          // Notify the print bridge client that jobs are available to print
-          io.emit("print_jobs_available", { storeId: "STORE_001" });
+          const storeIds = [...new Set((result.recordset || []).map(r => r.StoreId).filter(Boolean))];
+          for (const storeId of storeIds) {
+            if (hasMappedBridgeTokens()) {
+              io.to(`print_bridge_${storeId}`).emit("print_jobs_available", { storeId });
+            } else {
+              io.emit("print_jobs_available", { storeId });
+            }
+          }
         }
       }
     } catch (err) {

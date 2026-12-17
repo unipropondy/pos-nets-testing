@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
+import HeaderClock from "../components/HeaderClock";
 import {
   View,
   Text,
@@ -27,6 +28,8 @@ type TableItem = {
   label: string;
   DiningSection: number;
   Status: number;
+  PAYMENT_STATUS?: number;
+  isYeahPayPaid?: boolean | number;
   Seats?: number;
   totalAmount?: number;
   currentOrderId?: string;
@@ -43,6 +46,84 @@ const SECTIONS = [
   { id: 4, label: "Takeaway" },
 ];
 
+const TableCardItem = React.memo(
+  ({
+    item,
+    onSelect,
+    getStatusBadge,
+  }: {
+    item: TableItem;
+    onSelect: (table: TableItem) => void;
+    getStatusBadge: (status: number, paymentStatus?: number | boolean | null) => { bg: string; text: string; border: string; label: string };
+  }) => {
+    const badge = getStatusBadge(item.Status, item.isYeahPayPaid);
+    const isAvailable = item.Status === 0;
+
+    return (
+      <TouchableOpacity
+        style={[
+          styles.tableCard,
+          { borderColor: badge.border },
+          isAvailable && styles.availableTableCard,
+        ]}
+        activeOpacity={0.85}
+        onPress={() => onSelect(item)}
+      >
+        {/* Table Header */}
+        <View style={styles.tableCardHeader}>
+          <View style={styles.tableNumberContainer}>
+            <Text style={styles.tableNumberText}>Table {item.label}</Text>
+            <Text style={styles.tableSectionSub}>Section {item.DiningSection}</Text>
+          </View>
+          <View style={[styles.statusBadge, { backgroundColor: badge.bg }]}>
+            <View style={[styles.statusDot, { backgroundColor: badge.text }]} />
+            <Text style={[styles.statusBadgeText, { color: badge.text }]}>
+              {badge.label}
+            </Text>
+          </View>
+        </View>
+
+        {/* Table Details */}
+        <View style={styles.tableCardBody}>
+          <View style={styles.seatsInfo}>
+            <Ionicons name="people-outline" size={16} color="#64748B" />
+            <Text style={styles.seatsText}>{item.Seats || 4} Seats</Text>
+          </View>
+
+          {!isAvailable && item.totalAmount ? (
+            <Text style={styles.totalAmountText}>
+              ${item.totalAmount.toFixed(2)}
+            </Text>
+          ) : null}
+
+          {!isAvailable && item.customerName ? (
+            <Text style={styles.customerNameText} numberOfLines={1}>
+              👤 {item.customerName}
+            </Text>
+          ) : null}
+        </View>
+
+        {/* Card Action Banner */}
+        <View
+          style={[
+            styles.cardActionBanner,
+            { backgroundColor: isAvailable ? "#F0FDF4" : "#F8FAFC" },
+          ]}
+        >
+          <Text
+            style={[
+              styles.cardActionText,
+              { color: isAvailable ? "#16A34A" : "#475569" },
+            ]}
+          >
+            {isAvailable ? "Select Table →" : "Open Order →"}
+          </Text>
+        </View>
+      </TouchableOpacity>
+    );
+  },
+);
+
 export default function TableSelectionScreen() {
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -58,7 +139,6 @@ export default function TableSelectionScreen() {
   const [statusFilter, setStatusFilter] = useState<string>("ALL"); // ALL, AVAILABLE, OCCUPIED, RESERVED
   const [menuOpen, setMenuOpen] = useState(false);
 
-  const [currentTime, setCurrentTime] = useState<string>("");
   const [currentDate, setCurrentDate] = useState<string>("");
 
   useEffect(() => {
@@ -72,17 +152,8 @@ export default function TableSelectionScreen() {
           year: "numeric",
         })
       );
-      setCurrentTime(
-        now.toLocaleTimeString("en-US", {
-          hour: "2-digit",
-          minute: "2-digit",
-          hour12: true,
-        })
-      );
     };
     updateDateTime();
-    const interval = setInterval(updateDateTime, 1000);
-    return () => clearInterval(interval);
   }, []);
 
   const fetchTables = async () => {
@@ -101,6 +172,8 @@ export default function TableSelectionScreen() {
         label: item.label || item.TableNumber || `T-${item.id}`,
         DiningSection: Number(item.DiningSection) || 1,
         Status: Number(item.Status) || 0,
+        PAYMENT_STATUS: Number(item.PAYMENT_STATUS ?? item.paymentStatus ?? 0),
+        isYeahPayPaid: Number(item.isYeahPayPaid) === 1,
         Seats: item.Seats ? Number(item.Seats) : 4,
         totalAmount: Number(item.totalAmount) || 0,
         currentOrderId: item.currentOrderId,
@@ -129,6 +202,9 @@ export default function TableSelectionScreen() {
   );
 
   useEffect(() => {
+    let lastTableSyncFetch = 0;
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+
     const handleTableSync = (data?: any) => {
       if (data?.tableId || data?.tableNo) {
         const cleanId = String(data?.tableId || "").replace(/^\{|\}$/g, "").trim().toLowerCase();
@@ -151,18 +227,29 @@ export default function TableSelectionScreen() {
           })
         );
       }
-      fetchTables();
+      const now = Date.now();
+      if (now - lastTableSyncFetch >= 5000) {
+        lastTableSyncFetch = now;
+        fetchTables();
+      } else if (!syncTimer) {
+        syncTimer = setTimeout(() => {
+          syncTimer = null;
+          lastTableSyncFetch = Date.now();
+          fetchTables();
+        }, 5000 - (now - lastTableSyncFetch));
+      }
     };
     socket.on("table_status_updated", handleTableSync);
     socket.on("table_config_updated", handleTableSync);
     return () => {
+      if (syncTimer) clearTimeout(syncTimer);
       socket.off("table_status_updated", handleTableSync);
       socket.off("table_config_updated", handleTableSync);
     };
   }, []);
 
   // Filter Logic
-  const filteredTables = tables.filter((t) => {
+  const filteredTables = useMemo(() => tables.filter((t) => {
     // Search query filter
     const matchesSearch =
       t.label.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -182,10 +269,19 @@ export default function TableSelectionScreen() {
     }
 
     return matchesSearch && matchesSection && matchesStatus;
-  });
+  }), [tables, searchQuery, selectedSection, statusFilter]);
 
   // Select Table Handler
   const handleSelectTable = (table: TableItem) => {
+    if (Number(table.Status) === 1 && Number(table.isYeahPayPaid) === 1) {
+      alert("This table is already PAID. Please wait until the current order is served.");
+      return;
+    }
+    const trace = (globalThis as any).__posPerfTrace;
+    if (trace) {
+      trace.tableSelectT0 = performance.now();
+      console.log(`⏱️ [PERF] [${trace.id}] table_selected table=${table.label} since_settle=${Math.round(trace.tableSelectT0 - trace.t0)}ms`);
+    }
     useCartStore.getState().cancelPendingSync();
     const isTakeaway = table.DiningSection === 4;
     const sectionName = `SECTION_${table.DiningSection}`;
@@ -217,7 +313,10 @@ export default function TableSelectionScreen() {
     router.push("/(tabs)/category");
   };
 
-  const getStatusBadge = (status: number) => {
+  const getStatusBadge = (status: number, paymentStatus?: number | boolean | null) => {
+    if (Number(status) === 1 && Number(paymentStatus) === 1) {
+      return { bg: "#E0F2FE", text: "#0ea5e9", border: "#BAE6FD", label: "PAID" };
+    }
     switch (status) {
       case 1:
       case 2:
@@ -273,7 +372,7 @@ export default function TableSelectionScreen() {
             <Text style={styles.dateTimeText}>{currentDate}</Text>
             <View style={styles.dateTimeDivider} />
             <Ionicons name="time-outline" size={16} color="#FF4D5E" />
-            <Text style={styles.dateTimeText}>{currentTime}</Text>
+            <HeaderClock style={styles.dateTimeText} />
           </View>
         </View>
 
@@ -447,73 +546,13 @@ export default function TableSelectionScreen() {
           numColumns={isLandscape ? 5 : 2}
           key={isLandscape ? "grid-5" : "grid-2"}
           contentContainerStyle={styles.gridContent}
-          renderItem={({ item }) => {
-            const badge = getStatusBadge(item.Status);
-            const isAvailable = item.Status === 0;
-
-            return (
-              <TouchableOpacity
-                style={[
-                  styles.tableCard,
-                  { borderColor: badge.border },
-                  isAvailable && styles.availableTableCard,
-                ]}
-                activeOpacity={0.85}
-                onPress={() => handleSelectTable(item)}
-              >
-                {/* Table Header */}
-                <View style={styles.tableCardHeader}>
-                  <View style={styles.tableNumberContainer}>
-                    <Text style={styles.tableNumberText}>Table {item.label}</Text>
-                    <Text style={styles.tableSectionSub}>Section {item.DiningSection}</Text>
-                  </View>
-                  <View style={[styles.statusBadge, { backgroundColor: badge.bg }]}>
-                    <View style={[styles.statusDot, { backgroundColor: badge.text }]} />
-                    <Text style={[styles.statusBadgeText, { color: badge.text }]}>
-                      {badge.label}
-                    </Text>
-                  </View>
-                </View>
-
-                {/* Table Details */}
-                <View style={styles.tableCardBody}>
-                  <View style={styles.seatsInfo}>
-                    <Ionicons name="people-outline" size={16} color="#64748B" />
-                    <Text style={styles.seatsText}>{item.Seats || 4} Seats</Text>
-                  </View>
-
-                  {!isAvailable && item.totalAmount ? (
-                    <Text style={styles.totalAmountText}>
-                      ${item.totalAmount.toFixed(2)}
-                    </Text>
-                  ) : null}
-
-                  {!isAvailable && item.customerName ? (
-                    <Text style={styles.customerNameText} numberOfLines={1}>
-                      👤 {item.customerName}
-                    </Text>
-                  ) : null}
-                </View>
-
-                {/* Card Action Banner */}
-                <View
-                  style={[
-                    styles.cardActionBanner,
-                    { backgroundColor: isAvailable ? "#F0FDF4" : "#F8FAFC" },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.cardActionText,
-                      { color: isAvailable ? "#16A34A" : "#475569" },
-                    ]}
-                  >
-                    {isAvailable ? "Select Table →" : "Open Order →"}
-                  </Text>
-                </View>
-              </TouchableOpacity>
-            );
-          }}
+          renderItem={({ item }) => (
+            <TableCardItem
+              item={item}
+              onSelect={handleSelectTable}
+              getStatusBadge={getStatusBadge}
+            />
+          )}
         />
       )}
     </SafeAreaView>

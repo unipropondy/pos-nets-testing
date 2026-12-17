@@ -2,6 +2,7 @@ const express = require("express");
 const router = express.Router();
 const sql = require("mssql");
 const { poolPromise } = require("../config/db");
+const { measureDbRequest } = require("../utils/dbRequestMetrics");
 const { getHoldOvertimeMinutes } = require("../utils/settingsCache");
 
 // In-memory table locks
@@ -80,6 +81,26 @@ router.get("/all", async (req, res) => {
         WHEN Status = 3 AND ModifiedOn IS NOT NULL AND DATEDIFF(MINUTE, ModifiedOn, GETDATE()) >= @holdMinutes THEN 1 
         ELSE 0 
       END AS isHoldOvertime,
+      CASE
+        WHEN Status = 1 AND ISNULL(PAYMENT_STATUS, 0) = 1 AND CurrentOrderId IS NOT NULL AND EXISTS (
+          SELECT 1
+          FROM SettlementHeader sh
+          JOIN PaymentTransactionDetails ptd
+            ON ptd.ReferenceId = sh.SettlementID
+           AND ptd.ReferenceType = 'BILL'
+           AND ISNULL(ptd.Amount, 0) > 0
+          JOIN Paymode pm
+            ON pm.Position = ptd.PayModeId
+          WHERE sh.BillNo = TableMaster.CurrentOrderId
+            AND (
+              ISNULL(ptd.IsYeahPay, 0) = 1
+              OR ISNULL(pm.YeahPayEnabled, 0) = 1
+              OR UPPER(LTRIM(RTRIM(ISNULL(pm.PayMode, '')))) LIKE '%YEAHPAY%'
+              OR (ISNULL(sh.SER_NAME, '') = 'Kiosk' AND UPPER(LTRIM(RTRIM(ISNULL(pm.PayMode, '')))) = 'PAYNOW')
+            )
+        ) THEN 1
+        ELSE 0
+      END AS isYeahPayPaid,
       CONVERT(VARCHAR, ModifiedOn, 126) as ModifiedOn
       FROM TableMaster
     `;
@@ -91,7 +112,7 @@ router.get("/all", async (req, res) => {
     }
     query += ` ORDER BY SortCode`;
 
-    const result = await request.query(query);
+    const result = await measureDbRequest("tables.all", () => request.query(query));
     res.json(result.recordset || []);
   } catch (err) {
     console.error("TABLES ERROR:", err);

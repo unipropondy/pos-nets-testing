@@ -6,7 +6,7 @@ import { API_URL } from "@/constants/Config";
 import { Fonts } from "@/constants/Fonts";
 import { socket } from "@/constants/socket";
 import { Theme } from "@/constants/theme";
-import { Ionicons, MaterialCommunityIcons } from "@expo/vector-icons";
+import { Ionicons, MaterialCommunityIcons, MaterialIcons } from "@expo/vector-icons";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { LinearGradient } from "expo-linear-gradient";
 import { useFocusEffect, useLocalSearchParams, useRouter } from "expo-router";
@@ -676,8 +676,11 @@ const DesktopSectionTab = React.memo(({
   );
 });
 
-const getStatusUI = (status: number, diningSection?: number) => {
+const getStatusUI = (status: number, diningSection?: number, paymentStatus?: number | boolean | null) => {
   const s = Number(status);
+  if (s === 1 && Number(paymentStatus) === 1) {
+    return { text: "PAID", color: "#0ea5e9", lightBg: "#F0F9FF" };
+  }
   switch (s) {
     case 1:
       if (diningSection === 4) {
@@ -707,7 +710,7 @@ const RotatingSyncIcon = ({ size = 16, color = "#3b82f6" }: { size?: number; col
         toValue: 1,
         duration: 1500,
         easing: Easing.linear,
-        useNativeDriver: true,
+        useNativeDriver: Platform.OS !== "web",
       })
     );
     anim.start();
@@ -793,7 +796,7 @@ const TableItemComponent = React.memo(
         Number(item.isOvertime) === 1 ||
         Number(item.isHoldOvertime) === 1);
 
-    let ui = getStatusUI(status, item.DiningSection);
+    let ui = getStatusUI(status, item.DiningSection, (item as any).isYeahPayPaid);
 
     // Dynamic Overtime: If occupied (Dining/Hold) and flagged as overtime, override UI
     if ((status === 1 || status === 3) && isOvertime) {
@@ -1141,7 +1144,7 @@ const TableItemComponent = React.memo(
             </View>
           )}
 
-          {/* 🚀 QR ORDER INDICATOR (QR badge) */}
+          {/* 🚀 QR / KIOSK ORDER INDICATOR */}
           {((tableData?.entryStatus !== undefined && tableData?.entryStatus !== null)
             ? tableData.entryStatus
             : item.entryStatus) === "q" &&
@@ -1149,6 +1152,22 @@ const TableItemComponent = React.memo(
               <View style={styles.qrBadge}>
                 <Ionicons
                   name="qr-code"
+                  size={Math.max(14, itemSize * 0.18)}
+                  color={ui.color}
+                />
+              </View>
+            )}
+          {String(
+            (tableData?.entryStatus !== undefined && tableData?.entryStatus !== null)
+              ? tableData.entryStatus
+              : item.entryStatus || "",
+          )
+            .trim()
+            .toUpperCase() === "K" &&
+            status !== 0 && (
+              <View style={styles.qrBadge}>
+                <MaterialIcons
+                  name="touch-app"
                   size={Math.max(14, itemSize * 0.18)}
                   color={ui.color}
                 />
@@ -2047,13 +2066,25 @@ export default function Category() {
           if (matchId || matchNo) {
             return {
               ...tbl,
+              ...(data.tableNo ? { label: String(data.tableNo) } : {}),
               Status: Number(data.status ?? 0),
-              totalAmount: Number(data.totalAmount ?? 0),
+              totalAmount:
+                Number(data.status ?? 0) === 0
+                  ? 0
+                  : data.totalAmount !== undefined && data.totalAmount !== null
+                    ? Number(data.totalAmount)
+                    : tbl.totalAmount,
               customerName: data.customerName ?? undefined,
               pax: data.pax ?? undefined,
               entryStatus: data.entryStatus ?? undefined,
               StartTime: data.startTime ?? undefined,
               lockedByName: data.lockedByName ?? undefined,
+              isYeahPayPaid:
+                Number(data.status ?? 0) === 0
+                  ? false
+                  : data.isYeahPayPaid !== undefined
+                    ? Number(data.isYeahPayPaid) === 1
+                    : (tbl as any).isYeahPayPaid,
             };
           }
           return tbl;
@@ -2139,6 +2170,7 @@ export default function Category() {
             lastModified: item.ModifiedOn,
             entryStatus: item.entryStatus || item.entry_status,
             paymentStatus: Number(item.paymentStatus) || 0,
+            isYeahPayPaid: Number(item.isYeahPayPaid) === 1,
             customerName: item.customerName || item.CustomerName || null,
             pax: item.pax || item.Pax || null,
             TableType: item.TableType,
@@ -2620,6 +2652,14 @@ export default function Category() {
       }
 
       const status = effectiveStatus;
+    const isYpPaid = Number((item as any).isYeahPayPaid ?? 0) === 1;
+    if (status === 1 && isYpPaid) {
+      Alert.alert(
+        "Table Already Paid",
+        "This table is already PAID. Please wait until the current order is served."
+      );
+      return;
+    }
 
       if (status === 1 || status === 2 || status === 3 || status === 4) {
         // For occupied tables, set context and go to summary/menu
@@ -2732,6 +2772,14 @@ export default function Category() {
                 : 1
         : Number(item.Status);
     const status = effectiveStatus;
+    const isYpPaid = Number((item as any).isYeahPayPaid ?? 0) === 1;
+    if (status === 1 && isYpPaid) {
+      Alert.alert(
+        "Table Already Paid",
+        "This table is already PAID. Please wait until the current order is served."
+      );
+      return;
+    }
 
     let newContext: any;
     if (activeTab === "TAKEAWAY" || item.DiningSection === 4) {
@@ -5023,6 +5071,31 @@ export default function Category() {
                     <Text style={styles.subMenuItemText}>Table QR Codes</Text>
                   </TouchableOpacity>
 
+                  {/* Kiosk Mode Entry Button (only shown when EnableKiosk is enabled) */}
+                  {((useGeneralSettingsStore.getState().settings as any)?.enableKiosk === true ||
+                    (useGeneralSettingsStore.getState().settings as any)?.enableKiosk === 1 ||
+                    (useGeneralSettingsStore.getState().settings as any)?.EnableKiosk === true ||
+                    (useGeneralSettingsStore.getState().settings as any)?.EnableKiosk === 1) && (
+                    <TouchableOpacity
+                      activeOpacity={0.7}
+                      style={styles.subMenuItem}
+                      onPress={() => {
+                        setIsMenuVisible(false);
+                        router.push("/kiosk" as any);
+                      }}
+                    >
+                      <View
+                        style={[
+                          styles.menuIconContainer,
+                          { backgroundColor: "#ea580c" + "15" },
+                        ]}
+                      >
+                        <Ionicons name="tablet-portrait-outline" size={18} color="#ea580c" />
+                      </View>
+                      <Text style={styles.subMenuItemText}>Kiosk</Text>
+                    </TouchableOpacity>
+                  )}
+
                   <TouchableOpacity
                     activeOpacity={0.7}
                     style={styles.subMenuItem}
@@ -5839,7 +5912,7 @@ export default function Category() {
               const isSelectedSrc = item.id === moveSourceTable?.id;
               const isSelectedDst = item.id === moveDestTable?.id;
               const occupied = moveStep === "source";
-              const statusUi = getStatusUI(Number(item.Status), item.DiningSection);
+              const statusUi = getStatusUI(Number(item.Status), item.DiningSection, (item as any).isYeahPayPaid);
 
               return (
                 <TouchableOpacity

@@ -14,6 +14,7 @@ router.get("/payment-methods", async (req, res) => {
           DeviceSN,
           DeviceSalt,
           YeahPayEnabled,
+          ISNULL(Kiosk_Active, 0)    as Kiosk_Active,
           ISNULL(Commission, 0)      as commission,
           ISNULL(ServiceCharge, 0)   as serviceCharge,
           ISNULL(IsEntertainment, 0) as isEntertainment,
@@ -21,7 +22,14 @@ router.get("/payment-methods", async (req, res) => {
         FROM [dbo].[Paymode] 
         ORDER BY Position ASC
       `);
-    res.json(result.recordset || []);
+    const seen = new Set();
+    const deduped = (result.recordset || []).filter((row) => {
+      const key = String(row.payMode || "").trim().toUpperCase();
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    res.json(deduped);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -184,7 +192,7 @@ const getReportDateWhereSqlForRange = (startDateStr, endDateStr, saleDateColumn 
   const cleanCol = String(saleDateColumn).trim();
   if (cleanCol.includes("LastSettlementDate")) {
     const prefix = cleanCol.includes(".") ? cleanCol.split(".")[0] + "." : "";
-    return `((CAST(${prefix}start_date AS DATE) >= ${sgtStart} AND CAST(${prefix}start_date AS DATE) <= ${sgtEnd}) OR (CAST(${prefix}LastSettlementDate AS DATE) >= ${sgtStart} AND CAST(${prefix}LastSettlementDate AS DATE) <= ${sgtEnd}))`;
+    return `((CAST(${prefix}start_date AS DATE) >= ${sgtStart} AND CAST(${prefix}start_date AS DATE) <= ${sgtEnd}) OR (CAST(${prefix}LastSettlementDate AS DATE) >= ${sgtStart} AND CAST(${prefix}LastSettlementDate AS DATE) <= ${sgtEnd}) OR (${prefix}start_date IS NULL AND ${prefix}LastSettlementDate IS NULL AND CAST(${prefix}CreatedOn AS DATE) >= ${sgtStart} AND CAST(${prefix}CreatedOn AS DATE) <= ${sgtEnd}))`;
   }
   const resolved = resolveBusinessDateColumn(saleDateColumn);
   return `CAST(${resolved} AS DATE) >= ${sgtStart} AND CAST(${resolved} AS DATE) <= ${sgtEnd}`;
@@ -913,7 +921,11 @@ router.get("/detail/:id/payments", async (req, res) => {
           ptd.ReferenceNo,
           COALESCE(NULLIF(LTRIM(RTRIM(pm.Description)), ''), LTRIM(RTRIM(pm.PayMode)), 'CASH') AS PayModeName
         FROM PaymentTransactionDetails ptd
-        LEFT JOIN Paymode pm ON pm.Position = ptd.PayModeId
+        OUTER APPLY (
+          SELECT TOP 1 Description, PayMode
+          FROM Paymode
+          WHERE Position = ptd.PayModeId
+        ) pm
         WHERE ptd.ReferenceId = @Id AND ptd.ReferenceType = 'BILL'
       `);
 
@@ -2221,11 +2233,12 @@ router.post("/save", async (req, res) => {
       // 🚀 SYNC SYIELD: Fetch Master GUID OrderId, Pax, CustomerName and MobileNo for Relation Integrity
       const guidRes = await transaction.request()
         .input("orderNo", sql.NVarChar(100), displayOrderId)
-        .query("SELECT TOP 1 OrderId, Pax, CustomerName, MobileNo FROM RestaurantOrderCur WITH (UPDLOCK) WHERE OrderNumber = @orderNo");
+        .query("SELECT TOP 1 OrderId, Pax, CustomerName, MobileNo, entry_status FROM RestaurantOrderCur WITH (UPDLOCK) WHERE OrderNumber = @orderNo");
       const guidOrderId = guidRes.recordset[0]?.OrderId || settlementId;
       orderPax = guidRes.recordset[0]?.Pax;
       orderCustomerName = guidRes.recordset[0]?.CustomerName;
       orderMobileNo = guidRes.recordset[0]?.MobileNo;
+      const orderEntryStatus = guidRes.recordset[0]?.entry_status ? String(guidRes.recordset[0].entry_status).trim() : null;
       console.log(`[SAVE SALE] Master Sync -> GUID OrderId: ${guidOrderId}, orderPax: ${orderPax}, orderCustomerName: ${orderCustomerName}, orderMobileNo: ${orderMobileNo}`);
 
       // Split Bill unique bill/invoice suffix generator
@@ -2290,6 +2303,7 @@ router.post("/save", async (req, res) => {
         .input("GuestName", sql.NVarChar(100), req.body.customerName ? req.body.customerName.trim().substring(0, 100) : (orderCustomerName || tableCustomerName || null))
         .input("Pax", sql.Int, req.body.pax ? parseInt(req.body.pax) : (orderPax || tablePax || null))
         .input("startDate", sql.Date, formattedStartDate)
+        .input("entryStatus", sql.VarChar(10), orderEntryStatus)
         .query(`
         -- 1. Insert into SettlementHeader
         IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('SettlementHeader') AND name = 'OrderId' AND is_identity = 0)
@@ -2298,12 +2312,12 @@ router.post("/save", async (req, res) => {
             SettlementID, LastSettlementDate, LastDayEndDate, SubTotal, TotalTax, DiscountAmount, DiscountType, 
             BillNo, OrderType, TableNo, Section, MemberId, CashierID, BusinessUnitId, 
             SysAmount, ManualAmount, CreatedBy, CreatedOn, SER_NAME, MobileNo, 
-            VoidItemQty, VoidItemAmount, RoundedBy, ServiceCharge, GuestName, Pax, TotalPax, TakeawayCharge, start_date, OrderId
+            VoidItemQty, VoidItemAmount, RoundedBy, ServiceCharge, GuestName, Pax, TotalPax, TakeawayCharge, start_date, entry_status, OrderId
           ) VALUES (
             @SettlementID, GETDATE(), GETDATE(), @SubTotal, @TotalTax, @DiscountAmount, @DiscountType, 
             @BillNo, @OrderType, @TableNo, @Section, @MemberId, @CashierID, @BusinessUnitId, 
             @SysAmount, @ManualAmount, @CreatedBy, GETDATE(), @SER_NAME, @MobileNo, 
-            @VoidItemQty, @VoidItemAmount, @RoundedBy, @ServiceCharge, @GuestName, @Pax, @Pax, @TakeawayCharge, @startDate, @DailySeq
+            @VoidItemQty, @VoidItemAmount, @RoundedBy, @ServiceCharge, @GuestName, @Pax, @Pax, @TakeawayCharge, @startDate, @entryStatus, @DailySeq
           );
         END
         ELSE
@@ -2312,12 +2326,12 @@ router.post("/save", async (req, res) => {
             SettlementID, LastSettlementDate, LastDayEndDate, SubTotal, TotalTax, DiscountAmount, DiscountType, 
             BillNo, OrderType, TableNo, Section, MemberId, CashierID, BusinessUnitId, 
             SysAmount, ManualAmount, CreatedBy, CreatedOn, SER_NAME, MobileNo, 
-            VoidItemQty, VoidItemAmount, RoundedBy, ServiceCharge, GuestName, Pax, TotalPax, TakeawayCharge, start_date
+            VoidItemQty, VoidItemAmount, RoundedBy, ServiceCharge, GuestName, Pax, TotalPax, TakeawayCharge, start_date, entry_status
           ) VALUES (
             @SettlementID, GETDATE(), GETDATE(), @SubTotal, @TotalTax, @DiscountAmount, @DiscountType, 
             @BillNo, @OrderType, @TableNo, @Section, @MemberId, @CashierID, @BusinessUnitId, 
             @SysAmount, @ManualAmount, @CreatedBy, GETDATE(), @SER_NAME, @MobileNo, 
-            @VoidItemQty, @VoidItemAmount, @RoundedBy, @ServiceCharge, @GuestName, @Pax, @Pax, @TakeawayCharge, @startDate
+            @VoidItemQty, @VoidItemAmount, @RoundedBy, @ServiceCharge, @GuestName, @Pax, @Pax, @TakeawayCharge, @startDate, @entryStatus
           );
         END
 

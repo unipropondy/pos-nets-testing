@@ -110,8 +110,13 @@ export type AuthState = {
 
 /* ================= HEARTBEAT TIMER ================= */
 let heartbeatTimer: any = null;
+let heartbeatInitialTimeout: any = null;
 
 const clearHeartbeatTimer = () => {
+  if (heartbeatInitialTimeout) {
+    clearTimeout(heartbeatInitialTimeout);
+    heartbeatInitialTimeout = null;
+  }
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
@@ -185,8 +190,8 @@ export const useAuthStore = create<AuthState>()(
         const { isLoggedIn, user, sessionId } = get();
         if (!isLoggedIn || !user?.userId || !sessionId) return;
 
-        // Initial heartbeat after 2s
-        setTimeout(sendHeartbeatPing, 2000);
+        // Initial heartbeat after 5s to avoid cold-start SQL contention
+        heartbeatInitialTimeout = setTimeout(sendHeartbeatPing, 5000);
         // Then every 45 seconds (server timeout is 300s)
         heartbeatTimer = setInterval(sendHeartbeatPing, 45000);
       },

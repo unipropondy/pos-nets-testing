@@ -338,25 +338,40 @@ export default function CartScreen() {
   React.useEffect(() => {
     const tableId = orderContext?.tableId || currentTableData?.tableId;
     if (!tableId) return;
-    const handleCartUpdate = (data: { tableId: string }) => {
-      if (String(data.tableId) === String(tableId)) useCartStore.getState().fetchCartFromDB(tableId);
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleCartUpdate = (data: { tableId: string; originSocketId?: string }) => {
+      if (data?.originSocketId && data.originSocketId === socket.id) return;
+      if (String(data.tableId) === String(tableId)) {
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          useCartStore.getState().fetchCartFromDB(tableId);
+        }, 250);
+      }
     };
     socket.on("cart_updated", handleCartUpdate);
-    return () => { socket.off("cart_updated", handleCartUpdate); };
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      socket.off("cart_updated", handleCartUpdate);
+    };
   }, [orderContext?.tableId, currentTableData?.tableId]);
 
   React.useEffect(() => {
     const tableId = orderContext?.tableId || currentTableData?.tableId;
-    if (tableId) {
-      fetch(`${API_URL}/api/tables/${tableId}`)
-        .then(res => res.json())
-        .then(data => {
-          if (data.success && data.table?.CurrentOrderId) {
-            useCartStore.getState().setTableOrderId(tableId, data.table.CurrentOrderId);
-          }
-        })
-        .catch(err => console.error("Cart ID sync error:", err));
-    }
+    if (!tableId) return;
+    const controller = new AbortController();
+    fetch(`${API_URL}/api/tables/${tableId}`, { signal: controller.signal })
+      .then(res => res.json())
+      .then(data => {
+        if (!controller.signal.aborted && data.success && data.table?.CurrentOrderId) {
+          useCartStore.getState().setTableOrderId(tableId, data.table.CurrentOrderId);
+        }
+      })
+      .catch(err => {
+        if (err?.name !== "AbortError") {
+          console.error("Cart ID sync error:", err);
+        }
+      });
+    return () => controller.abort();
   }, [orderContext?.tableId, currentTableData?.tableId]);
 
   const currentTableOrderId = useCartStore((state: any) => orderContext?.tableId ? state.tableOrderIds[orderContext.tableId] : undefined);

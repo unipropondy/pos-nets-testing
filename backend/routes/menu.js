@@ -73,6 +73,69 @@ router.get("/dishgroups/all", async (req, res) => {
   }
 });
 
+router.get("/dishgroups/by-kitchens", async (req, res) => {
+  try {
+    const rawIds = String(req.query.ids || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const uniqueIds = Array.from(new Set(rawIds));
+    if (uniqueIds.length === 0) {
+      return res.json({ groupsByKitchen: {} });
+    }
+
+    const cacheKey = `dishgroups_by_kitchens_${[...uniqueIds].sort().join(",")}`;
+    const cached = getCached(cacheKey);
+    if (cached) return res.json(cached);
+
+    const pool = await poolPromise;
+    const request = pool.request();
+    const paramNames = uniqueIds.map((id, idx) => {
+      request.input(`cid_${idx}`, id);
+      return `@cid_${idx}`;
+    });
+
+    const result = await request.query(`
+      SELECT DISTINCT
+        CAST(cm.CategoryId AS VARCHAR(50)) AS KitchenId,
+        a.DishGroupId,
+        ISNULL(UPPER(LEFT(a.DishGroupName, 1)) + LOWER(SUBSTRING(a.DishGroupName, 2, LEN(a.DishGroupName))), a.DishGroupName) AS [DishGroupName],
+        a.SortCode,
+        ISNULL(a.IsPublished, 0) AS IsPublished
+      FROM CategoryMaster cm WITH (NOLOCK)
+      INNER JOIN DishGroupMaster a WITH (NOLOCK) ON a.IsActive = 1
+      LEFT JOIN DishGroupKitchentype dkt WITH (NOLOCK) ON a.DishGroupId = dkt.DishGroupId
+      WHERE cm.CategoryId IN (${paramNames.join(", ")})
+        AND (
+          a.CategoryId = cm.CategoryId
+          OR (cm.CategoryName IS NOT NULL AND LOWER(RTRIM(LTRIM(dkt.KitchenTypeName))) = LOWER(RTRIM(LTRIM(cm.CategoryName))))
+        )
+      ORDER BY KitchenId ASC, a.SortCode ASC, [DishGroupName] ASC
+    `);
+
+    const groupsByKitchen = {};
+    for (const id of uniqueIds) {
+      groupsByKitchen[String(id)] = [];
+    }
+    for (const row of result.recordset || []) {
+      const kId = String(row.KitchenId);
+      if (!groupsByKitchen[kId]) groupsByKitchen[kId] = [];
+      groupsByKitchen[kId].push({
+        DishGroupId: row.DishGroupId,
+        DishGroupName: row.DishGroupName,
+        SortCode: row.SortCode,
+        IsPublished: row.IsPublished,
+      });
+    }
+
+    const payload = { groupsByKitchen };
+    setCache(cacheKey, payload);
+    res.json(payload);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 router.get("/dishgroups/:CategoryId", async (req, res) => {
   try {
     const categoryId = req.params.CategoryId;
@@ -162,6 +225,15 @@ router.get("/dishes/all", async (req, res) => {
 
 router.get("/dishes/favourites", async (req, res) => {
   try {
+    const isKiosk = req.query.isKiosk === "true" || req.query.isKiosk === "1" || req.headers["x-kiosk"] === "true";
+    const cacheKey = isKiosk ? "dishes_favourites_kiosk" : "dishes_favourites_all";
+    const cached = getCached(cacheKey);
+    if (cached) return res.json(cached);
+
+    const filterClause = isKiosk
+      ? "AND ISNULL(d.IsPublished, 0) = 0 AND ISNULL(cat.IsPublished, 0) = 0 AND ISNULL(dgm.IsPublished, 0) = 0"
+      : "";
+
     const pool = await poolPromise;
     const result = await pool.request().query(`
       SELECT 
@@ -198,9 +270,12 @@ router.get("/dishes/favourites", async (req, res) => {
         SELECT *, ROW_NUMBER() OVER(PARTITION BY LOWER(TRIM(KitchenTypeName)) ORDER BY PrinterId) as rn 
         FROM PrintMaster WHERE IsActive = 1 AND IsEnabled = 1 AND PrinterType = 2
       ) pm ON LOWER(TRIM(ISNULL(ckt.KitchenTypeName, cat.CategoryName))) = LOWER(TRIM(pm.KitchenTypeName)) AND pm.rn = 1
-      WHERE d.IsActive = 1 AND d.isFavourite = 1
+      WHERE d.IsActive = 1 AND d.isFavourite = 1 ${filterClause}
       ORDER BY ISNULL(d.SordCode, 0) ASC, d.Name ASC
     `);
+    if (result && Array.isArray(result.recordset)) {
+      setCache(cacheKey, result.recordset);
+    }
     res.json(result.recordset);
   } catch (err) {
     res.status(500).send(err.message);
@@ -219,6 +294,8 @@ router.post("/dishes/:DishId/toggle-favourite", async (req, res) => {
         WHERE DishId = @DishId
       `);
     setCache("dishes_all", null);
+    setCache("dishes_favourites_kiosk", null);
+    setCache("dishes_favourites_all", null);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -297,12 +374,13 @@ router.get("/dishes/group/:DishGroupId", async (req, res) => {
                 OR dmap.DishGroupId = @DishGroupId
               )
  
-          ORDER BY ISNULL(d.SordCode, 0) ASC, d.Name ASC
+          ORDER BY SordCode ASC, [Name] ASC
       `);
     setCache(cacheKey, result.recordset);
     res.json(result.recordset);
   } catch (err) {
-    res.status(500).send(err.message);
+    console.error("GET /dishes/group/:DishGroupId error:", err.message);
+    res.status(500).json({ error: "Failed to load dishes for group" });
   }
 });
 
@@ -409,17 +487,24 @@ router.get("/image/:imageId", async (req, res) => {
     const sanitizedId = imageId.replace(/[^a-zA-Z0-9-]/g, "");
     const localFilePath = path.join(DISH_IMAGES_DIR, `${sanitizedId}.jpg`);
 
-    // 1. Check if image file exists in local disk folder first
+    // 1. Check if image file exists in local disk folder and is non-empty
     if (fs.existsSync(localFilePath)) {
-      res.set("Cache-Control", "public, max-age=31536000, immutable");
-      return res.sendFile(localFilePath);
+      const stat = fs.statSync(localFilePath);
+      if (stat.size > 0) {
+        res.set("Cache-Control", "public, max-age=31536000, immutable");
+        return res.sendFile(localFilePath);
+      }
+      try { fs.unlinkSync(localFilePath); } catch (_) { }
     }
 
-    // 2. Serve from memory cache if available
+    // 2. Serve from memory cache if available and non-empty
     const cachedBuffer = imageCache.get(imageId);
-    if (cachedBuffer) {
+    if (cachedBuffer && cachedBuffer.length > 0) {
       res.set("Cache-Control", "public, max-age=31536000, immutable");
       return res.type("image/jpeg").send(cachedBuffer);
+    }
+    if (cachedBuffer) {
+      imageCache.cache.delete(imageId);
     }
 
     // 3. Fall back to Local SQL DB (ImageList table)
@@ -442,9 +527,11 @@ router.get("/image/:imageId", async (req, res) => {
         } catch (_) { }
       }
 
-      // Save to local disk folder for permanent file storage
-      fs.writeFile(localFilePath, buffer, () => { });
-      imageCache.set(imageId, buffer);
+      // Save to local disk folder only if non-empty
+      if (buffer && buffer.length > 0) {
+        fs.writeFile(localFilePath, buffer, () => { });
+        imageCache.set(imageId, buffer);
+      }
 
       res.set("Cache-Control", "public, max-age=31536000, immutable");
       res.type("image/jpeg").send(buffer);

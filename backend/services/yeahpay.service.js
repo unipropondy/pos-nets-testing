@@ -244,10 +244,19 @@ Mgo5r6wk1g3/psKWDtPmVOw5
             // Verify response securityTrailer.sign when salt and sign are present
             const responseSign = response.data?.securityTrailer?.sign;
             if (salt && responseSign) {
+                const normalizedRespSign = String(responseSign).trim().toLowerCase();
                 const sortedResp = this.sortObjectKeys(parsed);
-                const expectedSign = crypto.createHash('sha256').update(salt + JSON.stringify(sortedResp)).digest('hex');
-                if (expectedSign !== responseSign) {
+                const expectedSign = crypto.createHash('sha256').update(salt + JSON.stringify(sortedResp)).digest('hex').toLowerCase();
+                const rawSign = crypto.createHash('sha256').update(salt + decryptedData).digest('hex').toLowerCase();
+                if (expectedSign !== normalizedRespSign && rawSign !== normalizedRespSign) {
                     console.error('[YeahPay] Response signature verification failed');
+                    if (action !== 'TRADE.QUERY' && bizOrderId) {
+                        console.warn(`[YeahPay] Attempting queryOrder reconciliation for bizOrderId=${bizOrderId}`);
+                        const reconciled = await this.queryOrder({ bizOrderId, deviceSn, salt, appId });
+                        if (reconciled && (reconciled.success || reconciled.isPending)) {
+                            return reconciled;
+                        }
+                    }
                     return {
                         success: false,
                         code: -1,

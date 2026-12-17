@@ -225,7 +225,28 @@ async function syncSingleItemToRemote(remotePool, entityName, action, data) {
     req.input("lockedBy", data.LockedByName || null);
     req.input("entryStatus", data.entry_status || null);
 
-    await req.query(`
+    const rawTableId = data.TableId ? String(data.TableId).replace(/[{}]/g, "").trim() : "";
+    const isValidGuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(rawTableId);
+    const hasDiningSection = data.DiningSection !== undefined && data.DiningSection !== null && String(data.DiningSection).trim() !== "";
+
+    if (rawTableId && !isValidGuid) {
+      console.warn(`[syncService] Rejecting TableMaster sync: invalid TableId GUID "${rawTableId}"`);
+      return false;
+    }
+
+    let whereClause = "";
+    if (isValidGuid) {
+      req.input("tableId", sql.UniqueIdentifier, rawTableId);
+      whereClause = "WHERE TableId = @tableId";
+    } else if (hasDiningSection && data.TableNumber) {
+      req.input("diningSection", Number(data.DiningSection));
+      whereClause = "WHERE TableNumber = @tblNo AND DiningSection = @diningSection";
+    } else {
+      console.warn(`[syncService] Rejecting TableMaster sync: missing TableId and DiningSection for TableNumber="${data.TableNumber || ""}"`);
+      return false;
+    }
+
+    const syncRes = await req.query(`
       UPDATE TableMaster
       SET Status = @status,
           StartTime = @startTime,
@@ -236,8 +257,14 @@ async function syncSingleItemToRemote(remotePool, entityName, action, data) {
           LockedByName = @lockedBy,
           entry_status = @entryStatus,
           ModifiedOn = GETDATE()
-      WHERE TableNumber = @tblNo
-    `).catch(() => {});
+      ${whereClause}
+    `).catch((err) => {
+      console.warn(`[syncService] TableMaster update failed:`, err.message);
+      return null;
+    });
+    if (syncRes && syncRes.rowsAffected && syncRes.rowsAffected[0] !== 1) {
+      console.warn(`[syncService] TableMaster update affected ${syncRes.rowsAffected[0]} rows (${whereClause})`);
+    }
     return true;
   }
 
@@ -257,7 +284,7 @@ async function syncSingleItemToRemote(remotePool, entityName, action, data) {
   }
 
   // Master Table push handling (DishGroupMaster, DishMaster, ImageList, TableMaster, ComboGroupMaster, Paymode, MemberMaster, etc.)
-  if (['DishGroupMaster', 'DishMaster', 'ImageList', 'TableMaster', 'ComboGroupMaster', 'ComboGroupDishMapping', 'ParentDishComboGroupMapping', 'ModifierMaster', 'DishModifier', 'DishGroupModifier', 'DishModifierGroup', 'CategoryMaster', 'Paymode', 'MemberMaster'].includes(entityName)) {
+  if (['DishGroupMaster', 'DishMaster', 'ImageList', 'TableMaster', 'ComboGroupMaster', 'ComboGroupDishMapping', 'ParentDishComboGroupMapping', 'ModifierMaster', 'DishModifier', 'DishGroupModifier', 'DishModifierGroup', 'CategoryMaster', 'Paymode', 'MemberMaster', 'PromotionMaster'].includes(entityName)) {
     const keys = Object.keys(data).filter(k => data[k] !== null && k !== 'rawSql');
     if (keys.length > 0) {
       const primaryKeyCol = keys[0]; // Primary column check
