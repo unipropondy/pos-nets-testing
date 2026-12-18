@@ -1295,14 +1295,15 @@ router.post("/save-cart", async (req, res) => {
         ioInst.emit("table_status_updated", {
           tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
           tableNo: cleanTableNo || undefined,
-          status: isTakeaway ? 0 : 1,
-          paymentStatus: isTakeaway ? 0 : 1,
-          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
-          totalAmount: isTakeaway ? 0 : totalAmountVal,
-          currentOrderId: isTakeaway ? null : orderNo,
-          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+          status: 1,
+          paymentStatus: 1,
+          isYeahPayPaid: isYpEmit ? 1 : 0,
+          totalAmount: totalAmountVal,
+          currentOrderId: orderNo,
+          entryStatus: resolvedEntryStatus,
         });
         ioInst.emit("tables_updated");
+        ioInst.emit("order_updated", { orderId: orderNo });
       }
     } catch (_) {}
         txSuccess = true;
@@ -1682,14 +1683,15 @@ router.post("/send", withDbLimiter, async (req, res) => {
         ioInst.emit("table_status_updated", {
           tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
           tableNo: cleanTableNo || undefined,
-          status: isTakeaway ? 0 : 1,
-          paymentStatus: isTakeaway ? 0 : 1,
-          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
-          totalAmount: isTakeaway ? 0 : totalAmountVal,
-          currentOrderId: isTakeaway ? null : orderNo,
-          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+          status: 1,
+          paymentStatus: 1,
+          isYeahPayPaid: isYpEmit ? 1 : 0,
+          totalAmount: totalAmountVal,
+          currentOrderId: orderNo,
+          entryStatus: resolvedEntryStatus,
         });
         ioInst.emit("tables_updated");
+        ioInst.emit("order_updated", { orderId: orderNo });
       }
     } catch (_) {}
 
@@ -2263,14 +2265,15 @@ router.post("/cancel", async (req, res) => {
         ioInst.emit("table_status_updated", {
           tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
           tableNo: cleanTableNo || undefined,
-          status: isTakeaway ? 0 : 1,
-          paymentStatus: isTakeaway ? 0 : 1,
-          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
-          totalAmount: isTakeaway ? 0 : totalAmountVal,
-          currentOrderId: isTakeaway ? null : orderNo,
-          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+          status: 1,
+          paymentStatus: 1,
+          isYeahPayPaid: isYpEmit ? 1 : 0,
+          totalAmount: totalAmountVal,
+          currentOrderId: orderNo,
+          entryStatus: resolvedEntryStatus,
         });
         ioInst.emit("tables_updated");
+        ioInst.emit("order_updated", { orderId: orderNo });
       }
     } catch (_) {}
 
@@ -2432,14 +2435,15 @@ router.post("/checkout", async (req, res) => {
         ioInst.emit("table_status_updated", {
           tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
           tableNo: cleanTableNo || undefined,
-          status: isTakeaway ? 0 : 1,
-          paymentStatus: isTakeaway ? 0 : 1,
-          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
-          totalAmount: isTakeaway ? 0 : totalAmountVal,
-          currentOrderId: isTakeaway ? null : orderNo,
-          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+          status: 1,
+          paymentStatus: 1,
+          isYeahPayPaid: isYpEmit ? 1 : 0,
+          totalAmount: totalAmountVal,
+          currentOrderId: orderNo,
+          entryStatus: resolvedEntryStatus,
         });
         ioInst.emit("tables_updated");
+        ioInst.emit("order_updated", { orderId: orderNo });
       }
     } catch (_) {}
     } catch (txErr) {
@@ -2544,14 +2548,15 @@ router.post("/remove-item", async (req, res) => {
         ioInst.emit("table_status_updated", {
           tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
           tableNo: cleanTableNo || undefined,
-          status: isTakeaway ? 0 : 1,
-          paymentStatus: isTakeaway ? 0 : 1,
-          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
-          totalAmount: isTakeaway ? 0 : totalAmountVal,
-          currentOrderId: isTakeaway ? null : orderNo,
-          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+          status: 1,
+          paymentStatus: 1,
+          isYeahPayPaid: isYpEmit ? 1 : 0,
+          totalAmount: totalAmountVal,
+          currentOrderId: orderNo,
+          entryStatus: resolvedEntryStatus,
         });
         ioInst.emit("tables_updated");
+        ioInst.emit("order_updated", { orderId: orderNo });
       }
     } catch (_) {}
 
@@ -3403,14 +3408,15 @@ router.post("/merge", async (req, res) => {
         ioInst.emit("table_status_updated", {
           tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
           tableNo: cleanTableNo || undefined,
-          status: isTakeaway ? 0 : 1,
-          paymentStatus: isTakeaway ? 0 : 1,
-          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
-          totalAmount: isTakeaway ? 0 : totalAmountVal,
-          currentOrderId: isTakeaway ? null : orderNo,
-          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+          status: 1,
+          paymentStatus: 1,
+          isYeahPayPaid: isYpEmit ? 1 : 0,
+          totalAmount: totalAmountVal,
+          currentOrderId: orderNo,
+          entryStatus: resolvedEntryStatus,
         });
         ioInst.emit("tables_updated");
+        ioInst.emit("order_updated", { orderId: orderNo });
       }
     } catch (_) {}
       console.log(
@@ -3701,14 +3707,15 @@ async function settlePaidQROrder(pool, orderNumber, payModeName = 'Yeahpay Payno
         ioInst.emit("table_status_updated", {
           tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
           tableNo: cleanTableNo || undefined,
-          status: isTakeaway ? 0 : 1,
-          paymentStatus: isTakeaway ? 0 : 1,
-          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
-          totalAmount: isTakeaway ? 0 : totalAmountVal,
-          currentOrderId: isTakeaway ? null : orderNo,
-          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+          status: 1,
+          paymentStatus: 1,
+          isYeahPayPaid: isYpEmit ? 1 : 0,
+          totalAmount: totalAmountVal,
+          currentOrderId: orderNo,
+          entryStatus: resolvedEntryStatus,
         });
         ioInst.emit("tables_updated");
+        ioInst.emit("order_updated", { orderId: orderNo });
       }
     } catch (_) {}
     console.log(`✅ [settlePaidQROrder] Order ${actualOrderNo} successfully settled with SettlementID: ${settlementId}`);
@@ -4600,14 +4607,15 @@ router.post("/kiosk/update-tent-number", async (req, res) => {
         ioInst.emit("table_status_updated", {
           tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
           tableNo: cleanTableNo || undefined,
-          status: isTakeaway ? 0 : 1,
-          paymentStatus: isTakeaway ? 0 : 1,
-          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
-          totalAmount: isTakeaway ? 0 : totalAmountVal,
-          currentOrderId: isTakeaway ? null : orderNo,
-          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+          status: 1,
+          paymentStatus: 1,
+          isYeahPayPaid: isYpEmit ? 1 : 0,
+          totalAmount: totalAmountVal,
+          currentOrderId: orderNo,
+          entryStatus: resolvedEntryStatus,
         });
         ioInst.emit("tables_updated");
+        ioInst.emit("order_updated", { orderId: orderNo });
       }
     } catch (_) {}
 
@@ -4869,11 +4877,11 @@ router.post("/complete-online-payment", async (req, res) => {
       );
     }
 
-    // 2c. Update RestaurantOrderCur (Takeaway -> closed; Dine-In -> OPEN/SENT to KDS)
+    // 2c. Update RestaurantOrderCur (keep Kiosk Takeaway & Dine-In OPEN/SENT to KDS until served)
     await transaction.request()
       .input("ordNo", sql.NVarChar(50), orderNo)
-      .input("isClosed", sql.Bit, isTakeaway ? 1 : 0)
-      .input("statusCode", sql.Int, isTakeaway ? 3 : 2)
+      .input("isClosed", sql.Bit, 0)
+      .input("statusCode", sql.Int, 2)
       .input("tent", sql.VarChar(20), tentNumber ? String(tentNumber).trim() : null)
       .input("isTent", sql.Bit, isTentNumber ? 1 : 0)
       .input("isSelf", sql.Bit, isSelfCollect ? 1 : 0)
@@ -4895,7 +4903,7 @@ router.post("/complete-online-payment", async (req, res) => {
         WHERE OrderNumber = @ordNo
       `);
 
-    // 3. Update TableMaster (release Takeaway, keep Dine-In active as PAID with CurrentOrderId)
+    // 3. Update TableMaster (keep Kiosk Takeaway & Dine-In active as PAID with CurrentOrderId until KDS serves)
     const cleanTid = toGuidOrNull(tableId);
     if (cleanTid || tableNo) {
       const tblReq = transaction.request()
@@ -4904,22 +4912,13 @@ router.post("/complete-online-payment", async (req, res) => {
         .input("total", sql.Decimal(18, 2), parsedTotal);
       if (cleanTid) tblReq.input("tid", sql.UniqueIdentifier, cleanTid);
 
-      if (isTakeaway) {
-        await tblReq.query(`
-          UPDATE TableMaster
-          SET Status = 0, CurrentOrderId = NULL, entry_status = NULL,
-              TotalAmount = 0, StartTime = NULL, PAYMENT_STATUS = 0, ModifiedOn = GETDATE()
-          WHERE ${cleanTid ? "TableId = @tid" : "RTRIM(LTRIM(TableNumber)) = RTRIM(LTRIM(@tblNo))"}
-        `);
-      } else {
-        await tblReq.query(`
-          UPDATE TableMaster
-          SET Status = 1, PAYMENT_STATUS = 1, CurrentOrderId = @ordNo,
-              entry_status = ${isKiosk ? "'K'" : "entry_status"},
-              TotalAmount = @total, ModifiedOn = GETDATE()
-          WHERE ${cleanTid ? "TableId = @tid" : "RTRIM(LTRIM(TableNumber)) = RTRIM(LTRIM(@tblNo))"}
-        `);
-      }
+      await tblReq.query(`
+        UPDATE TableMaster
+        SET Status = 1, PAYMENT_STATUS = 1, CurrentOrderId = @ordNo,
+            entry_status = ${isKiosk ? "'K'" : "entry_status"},
+            TotalAmount = @total, StartTime = ISNULL(StartTime, GETDATE()), ModifiedOn = GETDATE()
+        WHERE ${cleanTid ? "TableId = @tid" : "RTRIM(LTRIM(TableNumber)) = RTRIM(LTRIM(@tblNo))"}
+      `);
     }
 
     // 4. Fetch source order, active business date, items, cashier, terminal & insert SettlementHeader, RestaurantInvoice, SettlementItemDetail
@@ -5118,14 +5117,15 @@ router.post("/complete-online-payment", async (req, res) => {
         ioInst.emit("table_status_updated", {
           tableId: cleanTid ? String(cleanTid).toLowerCase() : undefined,
           tableNo: cleanTableNo || undefined,
-          status: isTakeaway ? 0 : 1,
-          paymentStatus: isTakeaway ? 0 : 1,
-          isYeahPayPaid: (!isTakeaway && isYpEmit) ? 1 : 0,
-          totalAmount: isTakeaway ? 0 : totalAmountVal,
-          currentOrderId: isTakeaway ? null : orderNo,
-          entryStatus: isTakeaway ? null : resolvedEntryStatus,
+          status: 1,
+          paymentStatus: 1,
+          isYeahPayPaid: isYpEmit ? 1 : 0,
+          totalAmount: totalAmountVal,
+          currentOrderId: orderNo,
+          entryStatus: resolvedEntryStatus,
         });
         ioInst.emit("tables_updated");
+        ioInst.emit("order_updated", { orderId: orderNo });
       }
     } catch (_) {}
 

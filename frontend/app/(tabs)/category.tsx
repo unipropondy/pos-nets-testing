@@ -4388,7 +4388,7 @@ export default function Category() {
             <View style={styles.menuDivider} />
 
             {/* Menu Options */}
-            <ScrollView style={{ flex: 1 }} showsVerticalScrollIndicator={false}>
+            <ScrollView style={Platform.OS === "web" ? { flex: 1 } : { maxHeight: height * 0.55 }} showsVerticalScrollIndicator={false}>
               {/* 1. Tables Dropdown */}
               <TouchableOpacity
                 activeOpacity={0.7}

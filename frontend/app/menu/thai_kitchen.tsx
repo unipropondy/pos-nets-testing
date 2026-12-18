@@ -593,7 +593,7 @@ export default function MenuScreen() {
   const isLandscape = width > height;
   const isTablet = Math.min(width, height) >= 500;
   const isPhone = !isTablet;
-  const [showCart, setShowCart] = useState(true);
+  const [showCart, setShowCart] = useState(width >= 768);
 
   const toggleCart = () => {
     if (Platform.OS !== "web") {
