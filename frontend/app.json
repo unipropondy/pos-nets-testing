@@ -56,7 +56,8 @@
           }
         }
       ],
-      "@react-native-community/datetimepicker"
+      "@react-native-community/datetimepicker",
+      "./plugins/withIminPrinter.js"
     ],
     "experiments": {
       "typedRoutes": true,

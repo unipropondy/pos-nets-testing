@@ -26,6 +26,7 @@ import { API_URL } from '@/constants/Config';
 import { useCompanySettingsStore } from '../stores/companySettingsStore';
 import { useAuthStore } from '../stores/authStore';
 import AuditLogModal from '../components/AuditLogModal';
+import KioskPrinterSettingsScreen from '../src/Kiosk/components/KioskPrinterSettingsScreen';
 
 export default function CompanySettingsScreen() {
   const { settings, loading, fetchSettings, updateSettings } = useCompanySettingsStore();
@@ -40,6 +41,7 @@ export default function CompanySettingsScreen() {
   const [kdsIp, setKdsIp] = useState('');
   const [loadingKitchens, setLoadingKitchens] = useState(false);
   const [showAddPrinterModal, setShowAddPrinterModal] = useState(false);
+  const [showKioskPrinterModal, setShowKioskPrinterModal] = useState(false);
   const [newPrinterName, setNewPrinterName] = useState('');
   const [newPrinterIP, setNewPrinterIP] = useState('');
 
@@ -840,6 +842,19 @@ export default function CompanySettingsScreen() {
                 Used exclusively for printing KDS orders.
               </Text>
             </View>
+
+            <View style={{ marginTop: 14, paddingTop: 14, borderTopWidth: 1, borderTopColor: Theme.border }}>
+              <TouchableOpacity
+                style={[styles.smallBtBtn, { backgroundColor: '#6366F1', width: '100%', height: 42, borderRadius: 10, justifyContent: 'center' }]}
+                onPress={() => setShowKioskPrinterModal(true)}
+                activeOpacity={0.8}
+              >
+                <Ionicons name="print-outline" size={16} color="#fff" />
+                <Text style={{ color: '#fff', fontSize: 13, fontFamily: Fonts.bold, marginLeft: 8 }}>
+                  Kiosk Ticket Printer Setup (iMin / SUNMI / LAN / USB)
+                </Text>
+              </TouchableOpacity>
+            </View>
           </View>
 
           {/* Tax & Currency */}
@@ -1252,6 +1267,50 @@ export default function CompanySettingsScreen() {
             </View>
           </View>
         </TouchableOpacity>
+      </Modal>
+
+      {/* Kiosk Ticket Printer Setup Modal */}
+      <Modal
+        visible={showKioskPrinterModal}
+        animationType="slide"
+        onRequestClose={() => setShowKioskPrinterModal(false)}
+      >
+        <SafeAreaView style={{ flex: 1, backgroundColor: '#F8FAFC' }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              paddingHorizontal: 16,
+              paddingVertical: 12,
+              backgroundColor: '#fff',
+              borderBottomWidth: 1,
+              borderBottomColor: '#E2E8F0',
+            }}
+          >
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <Ionicons name="hardware-chip" size={20} color="#6366F1" />
+              <Text style={{ fontSize: 16, fontWeight: '700', color: '#1E293B' }}>
+                Kiosk Ticket Printer Setup
+              </Text>
+            </View>
+            <TouchableOpacity
+              onPress={() => setShowKioskPrinterModal(false)}
+              style={{
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                backgroundColor: '#F1F5F9',
+                borderRadius: 8,
+              }}
+            >
+              <Text style={{ fontWeight: '700', color: '#475569' }}>Close</Text>
+            </TouchableOpacity>
+          </View>
+          <KioskPrinterSettingsScreen
+            printerContext="KIOSK"
+            onClose={() => setShowKioskPrinterModal(false)}
+          />
+        </SafeAreaView>
       </Modal>
     </SafeAreaView>
   );

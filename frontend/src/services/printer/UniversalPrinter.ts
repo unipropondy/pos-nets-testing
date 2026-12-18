@@ -12,6 +12,7 @@ import {
 import { usbPrinterDriver } from './drivers/UsbPrinter';
 import { lanPrinterDriver } from './drivers/LanPrinter';
 import { sunmiPrinterDriver } from './drivers/SunmiPrinter';
+import { iminPrinterDriver } from './drivers/IminPrinter';
 
 export class UniversalPrinterService {
   public readonly context: PrinterContext;
@@ -32,6 +33,9 @@ export class UniversalPrinterService {
     if (config.type === 'SUNMI') {
       return await sunmiPrinterDriver.getStatus(config);
     }
+    if (config.type === 'IMIN') {
+      return await iminPrinterDriver.getStatus(config);
+    }
     if (config.type === 'LAN') {
       return await lanPrinterDriver.getStatus(config);
     }
@@ -43,6 +47,9 @@ export class UniversalPrinterService {
     if (config.type === 'SUNMI') {
       return await sunmiPrinterDriver.connect(config);
     }
+    if (config.type === 'IMIN') {
+      return await iminPrinterDriver.connect(config);
+    }
     if (config.type === 'LAN') {
       return await lanPrinterDriver.connect(config);
     }
@@ -51,6 +58,9 @@ export class UniversalPrinterService {
 
   public async disconnect(): Promise<boolean> {
     const config = this.configManager.getConfig();
+    if (config.type === 'IMIN') {
+      return await iminPrinterDriver.disconnect();
+    }
     if (config.type === 'USB') {
       return await usbPrinterDriver.disconnect();
     }
@@ -61,6 +71,9 @@ export class UniversalPrinterService {
     const config = configOverride || (await this.configManager.loadConfig());
     if (config.type === 'SUNMI') {
       return await sunmiPrinterDriver.testPrint(config);
+    }
+    if (config.type === 'IMIN') {
+      return await iminPrinterDriver.testPrint(config);
     }
     if (config.type === 'LAN') {
       return await lanPrinterDriver.testPrint(config);
